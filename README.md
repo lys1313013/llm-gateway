@@ -170,11 +170,18 @@ pnpm dev
 | 路由 | `/api/route[/<id>]` | GET / POST / PUT / DELETE |
 | 模型 | `/api/exposed_model[/<id>]` | GET / POST / PUT / DELETE |
 | 模型测试 | `/api/exposed_model/<id>/test_time` | PUT |
-| 请求日志 | `/api/logs` | GET（`limit` / `offset` / `model` / `protocol`） |
+| 请求日志 | `/api/logs` | GET（`limit` / `offset` / `model` / `protocol` / `status_code` / `request_search` / `response_search` / `start_time` / `end_time`） |
 | 今日统计 | `/api/logs/today_stats` | GET |
+| 删除请求日志 | `/api/logs[/<id>]` | DELETE（批量请求体：`{"ids":[1,2]}`，1–500 个正整数 ID） |
 | Token 统计 | `/api/stats/daily_tokens` | GET（`start_date` / `end_date`） |
 
+请求日志的 `request_search` 和 `response_search` 分别在请求、返回 JSON 内容中做不区分大小写的字面包含匹配（`%`、`_` 不作为通配符），同时传入时按 AND 组合。时间条件筛选 `created_at`，使用带时区的 RFC3339 时间，起始边界包含、结束边界不包含，也支持只传一端；页面按本地时区选择，将结束时间转换为下一秒的开头，包含用户所选的完整结束秒。列表和总数共用筛选条件，翻页、刷新保留已应用的条件。
+
+内容搜索仅在填写对应条件时读取该 JSON 列，列表仍不返回完整请求/响应。建议配合时间范围使用；迁移 v2 新增 `created_at` 索引以缩小时间查询范围，JSON 子串匹配本身仍需扫描候选记录。升级时须先运行 `gateway migrate`（Compose 自动执行），大表建索引期间会阻塞写入，建议在低峰期执行。
+
 ---
+
+请求日志支持单条和当前页勾选批量物理删除，确认后永久删除所选记录及请求、响应内容；翻页、调整每页条数、筛选或刷新时清空勾选。每页条数可选 20、50、100、200、500。仅 root 和管理员可删除，管理员限本团队，root 可处理全部日志。批量接口返回 `data.deleted_logs` 实际删除数量，重复、不存在或权限范围外的 ID 不计入数量。删除会同步影响日志统计和会话聚合。
 
 ## 使用示例
 

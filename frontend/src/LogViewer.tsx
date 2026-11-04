@@ -1,12 +1,13 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
-import { Button, Card, Col, Descriptions, Input, Modal, Popconfirm, Row, Select, Space, Statistic, Table, Tag, Tooltip, Typography, message } from 'antd'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Button, Card, Col, DatePicker, Descriptions, Input, Modal, Popconfirm, Row, Select, Space, Statistic, Table, Tag, Tooltip, Typography, message } from 'antd'
 import type { TableColumnsType } from 'antd'
 import { ClusterOutlined } from '@ant-design/icons'
 import dayjs from 'dayjs'
+import type { Dayjs } from 'dayjs'
 import JsonViewer from './JsonViewer'
 import ConversationPreview from './ConversationPreview'
 import LogStatusTag from './LogStatusTag'
-import { apiFetch } from './api'
+import { apiFetch, getCurrentUser } from './api'
 
 const { Title, Text } = Typography
 
@@ -48,14 +49,34 @@ const protocolColor = (protocol?: string | null): string => {
   }
 }
 
+type LogFilters = {
+  model?: string
+  protocol?: string
+  status_code?: number
+  request_search?: string
+  response_search?: string
+  start_time?: string
+  end_time?: string
+}
+
 const LogViewer = () => {
+  const canDelete = [1, 2].includes(getCurrentUser()?.role ?? 99)
+  const [selectedIds, setSelectedIds] = useState<number[]>([])
+  const [deleting, setDeleting] = useState(false)
+  const deleteInFlight = useRef(false)
   const [currentPage, setCurrentPage] = useState(1)
+  const [pageSize, setPageSize] = useState(20)
   const [logs, setLogs] = useState<LogRecord[]>([])
   const [loading, setLoading] = useState(false)
   const [modalVisible, setModalVisible] = useState(false)
   const [currentLog, setCurrentLog] = useState<LogRecord | null>(null)
   const [headersModalVisible, setHeadersModalVisible] = useState(false)
   const [filterModel, setFilterModel] = useState('')
+  const [filterRequest, setFilterRequest] = useState('')
+  const [filterResponse, setFilterResponse] = useState('')
+  const [filterTimeRange, setFilterTimeRange] = useState<[Dayjs | null, Dayjs | null] | null>(null)
+  const [appliedFilters, setAppliedFilters] = useState<LogFilters>({})
+  const fetchSequence = useRef(0)
   const [filterProtocol, setFilterProtocol] = useState<string | undefined>(undefined)
   const [filterStatusCode, setFilterStatusCode] = useState<number | undefined>(undefined)
   const [statusCodeOptions, setStatusCodeOptions] = useState<number[]>([])
@@ -91,31 +112,35 @@ const LogViewer = () => {
     }
   }
 
-  const PAGE_SIZE = 20
-
-  const fetchLogs = async (page = 1, model?: string, protocol?: string, statusCode?: number) => {
+  const fetchLogs = useCallback(async (page = 1, filters: LogFilters = {}, size = 20) => {
+    const sequence = ++fetchSequence.current
     setLoading(true)
     try {
       const params = new URLSearchParams({
-        limit: String(PAGE_SIZE),
-        offset: String((page - 1) * PAGE_SIZE),
+        limit: String(size),
+        offset: String((page - 1) * size),
       })
-      if (model) params.append('model', model)
-      if (protocol) params.append('protocol', protocol)
-      if (statusCode) params.append('status_code', String(statusCode))
+      for (const [key, value] of Object.entries(filters)) {
+        if (value !== undefined && value !== '') params.set(key, String(value))
+      }
       const response = await apiFetch(`/api/logs?${params}`)
       const result = await response.json()
+      if (sequence !== fetchSequence.current) return
+      if (!response.ok || !result.success) {
+        throw new Error(result.message || '获取日志失败')
+      }
       if (result.success) {
         setLogs((result.data as LogRecord[]) ?? [])
         setTotal(result.total ?? 0)
       }
     } catch (error) {
+      if (sequence !== fetchSequence.current) return
       console.error('获取日志失败:', error)
-      message.error('获取日志失败')
+      message.error(error instanceof Error ? error.message : '获取日志失败')
     } finally {
-      setLoading(false)
+      if (sequence === fetchSequence.current) setLoading(false)
     }
-  }
+  }, [])
 
   useEffect(() => {
     // queueMicrotask 延迟到 effect 同步阶段之后执行，避免在 effect 体内同步 setState
@@ -124,30 +149,51 @@ const LogViewer = () => {
       void fetchTodayStats()
       void fetchStatusCodes()
     })
-  }, [])
+  }, [fetchLogs])
 
-  const handlePageChange = (page: number) => {
-    setCurrentPage(page)
-    void fetchLogs(page, filterModel || undefined, filterProtocol, filterStatusCode)
+  const handlePageChange = (page: number, size: number) => {
+    const nextPage = size === pageSize ? page : 1
+    setSelectedIds([])
+    setPageSize(size)
+    setCurrentPage(nextPage)
+    void fetchLogs(nextPage, appliedFilters, size)
   }
 
   const handleRefresh = () => {
+    setSelectedIds([])
     setCurrentPage(1)
-    void fetchLogs(1, filterModel || undefined, filterProtocol, filterStatusCode)
+    void fetchLogs(1, appliedFilters, pageSize)
     void fetchTodayStats()
   }
 
   const handleSearch = () => {
+    setSelectedIds([])
+    const filters: LogFilters = {
+      model: filterModel,
+      protocol: filterProtocol,
+      status_code: filterStatusCode,
+      request_search: filterRequest,
+      response_search: filterResponse,
+      start_time: filterTimeRange?.[0]?.startOf('second').toISOString(),
+      // Exclusive upper bound includes the entire selected second, even with microsecond DB timestamps.
+      end_time: filterTimeRange?.[1]?.startOf('second').add(1, 'second').toISOString(),
+    }
+    setAppliedFilters(filters)
     setCurrentPage(1)
-    void fetchLogs(1, filterModel || undefined, filterProtocol, filterStatusCode)
+    void fetchLogs(1, filters, pageSize)
   }
 
   const handleResetFilters = () => {
+    setSelectedIds([])
     setCurrentPage(1)
     setFilterModel('')
+    setFilterRequest('')
+    setFilterResponse('')
+    setFilterTimeRange(null)
+    setAppliedFilters({})
     setFilterProtocol(undefined)
     setFilterStatusCode(undefined)
-    void fetchLogs(1)
+    void fetchLogs(1, {}, pageSize)
   }
 
   const handleViewDetails = async (record: LogRecord) => {
@@ -165,32 +211,37 @@ const LogViewer = () => {
     }
   }
 
-  const handleDelete = useCallback(async (record: LogRecord) => {
+  const handleDelete = useCallback(async (ids: number[]) => {
+    if (deleteInFlight.current || ids.length === 0) return
+    deleteInFlight.current = true
+    setDeleting(true)
     try {
-      const res = await apiFetch(`/api/logs/${record.id}`, { method: 'DELETE' })
-      const json = await res.json()
-      if (!res.ok || !json.success) {
-        message.error(json.message || '删除失败')
-        return
-      }
-      message.success('已删除日志')
-      // Close the detail modal if it was showing the row we just deleted.
-      if (modalVisible && currentLog?.id === record.id) {
+      const res = await apiFetch('/api/logs', {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids }),
+      })
+      const result = await res.json()
+      if (!res.ok || !result.success) throw new Error(result.message || '删除失败')
+      const deleted = result.data.deleted_logs as number
+      message.success(`已物理删除 ${deleted} 条日志`)
+      setSelectedIds(previous => previous.filter(id => !ids.includes(id)))
+      if (currentLog && ids.includes(currentLog.id)) {
         setModalVisible(false)
+        setHeadersModalVisible(false)
         setCurrentLog(null)
       }
-      // Empty page fallback — re-fetch the previous page if this was the
-      // last row on the current page.
-      const wasLast = logs.length === 1 && currentPage > 1
-      const nextPage = wasLast ? currentPage - 1 : currentPage
-      if (wasLast) setCurrentPage(nextPage)
-      void fetchLogs(nextPage, filterModel || undefined, filterProtocol, filterStatusCode)
-      void fetchTodayStats()
+      const nextPage = Math.min(currentPage, Math.max(1, Math.ceil((total - deleted) / pageSize)))
+      setCurrentPage(nextPage)
+      await Promise.all([fetchLogs(nextPage, appliedFilters, pageSize), fetchTodayStats(), fetchStatusCodes()])
     } catch (e) {
       console.error('删除日志失败:', e)
-      message.error('删除日志失败')
+      message.error(e instanceof Error ? e.message : '删除日志失败')
+    } finally {
+      deleteInFlight.current = false
+      setDeleting(false)
     }
-  }, [modalVisible, currentLog, logs.length, currentPage, filterModel, filterProtocol, filterStatusCode])
+  }, [currentLog, currentPage, pageSize, total, appliedFilters, fetchLogs])
 
   const columns: TableColumnsType<LogRecord> = useMemo(
     () => [
@@ -344,24 +395,24 @@ const LogViewer = () => {
             <Button type="link" size="small" onClick={() => handleViewDetails(record)}>
               查看详情
             </Button>
-            <Popconfirm
-              title={`确定删除日志 #${record.id} 吗？此操作不可恢复。`}
+            {canDelete && <Popconfirm
+              title={`确定物理删除日志 #${record.id} 吗？此操作不可恢复。`}
               okText="删除"
               okButtonProps={{ danger: true }}
               cancelText="取消"
-              onConfirm={() => handleDelete(record)}
+              onConfirm={() => handleDelete([record.id])}
             >
-              <Button type="link" size="small" danger>删除</Button>
-            </Popconfirm>
+              <Button type="link" size="small" danger disabled={deleting}>删除</Button>
+            </Popconfirm>}
           </Space>
         ),
       },
     ],
-    [handleDelete],
+    [handleDelete, canDelete, deleting],
   )
 
   return (
-    <div>
+    <div inert={deleting}>
       <div
         style={{
           marginBottom: '24px',
@@ -396,7 +447,7 @@ const LogViewer = () => {
       </Row>
 
       <Card style={{ marginBottom: 16 }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12, alignItems: 'center' }}>
           <Space wrap>
             <Input
               placeholder="搜索模型"
@@ -426,15 +477,61 @@ const LogViewer = () => {
               style={{ width: 120 }}
               options={statusCodeOptions.map(code => ({ value: code, label: String(code) }))}
             />
+            <Input
+              aria-label="搜索请求参数"
+              placeholder="搜索请求参数"
+              value={filterRequest}
+              onChange={e => setFilterRequest(e.target.value)}
+              onPressEnter={handleSearch}
+              allowClear
+              style={{ width: 240 }}
+            />
+            <Input
+              aria-label="搜索返回参数"
+              placeholder="搜索返回参数"
+              value={filterResponse}
+              onChange={e => setFilterResponse(e.target.value)}
+              onPressEnter={handleSearch}
+              allowClear
+              style={{ width: 240 }}
+            />
+            <DatePicker.RangePicker
+              value={filterTimeRange}
+              onChange={value => setFilterTimeRange(value)}
+              showTime
+              format="YYYY-MM-DD HH:mm:ss"
+              placeholder={['开始时间', '结束时间']}
+              allowEmpty={[true, true]}
+              style={{ width: 'min(380px, 100%)' }}
+            />
             <Button type="primary" onClick={handleSearch} loading={loading}>
               搜索
             </Button>
+            <Button onClick={handleResetFilters}>重置</Button>
           </Space>
-          <Button onClick={handleResetFilters}>重置</Button>
         </div>
       </Card>
 
       <Card>
+        {canDelete && (
+          <Space wrap style={{ marginBottom: 16 }}>
+            <Text>已选 {selectedIds.length} 条</Text>
+            <Popconfirm
+              title={`确定物理删除选中的 ${selectedIds.length} 条日志？`}
+              description="将永久删除日志及其请求、响应内容，此操作不可恢复。"
+              okText="删除"
+              okButtonProps={{ danger: true }}
+              cancelText="取消"
+              disabled={selectedIds.length === 0 || loading || deleting}
+              onConfirm={() => handleDelete(selectedIds)}
+            >
+              <Button danger disabled={selectedIds.length === 0 || loading} loading={deleting}>
+                删除所选
+              </Button>
+            </Popconfirm>
+            {selectedIds.length > 0 && <Button onClick={() => setSelectedIds([])}>取消选择</Button>}
+          </Space>
+        )}
         <Table
           size="small"
           components={{
@@ -444,13 +541,21 @@ const LogViewer = () => {
           columns={columns}
           dataSource={logs}
           rowKey="id"
-          loading={loading}
+          rowSelection={canDelete ? {
+            selectedRowKeys: selectedIds,
+            onChange: keys => setSelectedIds(keys.map(Number)),
+            getCheckboxProps: () => ({
+              disabled: loading || deleting,
+            }),
+          } : undefined}
+          loading={loading || deleting}
           pagination={{
-            pageSize: PAGE_SIZE,
+            pageSize,
             current: currentPage,
             total,
             showTotal: (t) => `共 ${t} 条`,
-            showSizeChanger: false,
+            showSizeChanger: true,
+            pageSizeOptions: [20, 50, 100, 200, 500],
             onChange: handlePageChange,
           }}
         />
@@ -476,15 +581,15 @@ const LogViewer = () => {
               <Button size="small" onClick={() => setHeadersModalVisible(true)}>
                 查看请求头
               </Button>
-              {currentLog && (
+              {currentLog && canDelete && (
                 <Popconfirm
-                  title={`确定删除日志 #${currentLog.id} 吗？此操作不可恢复。`}
+                  title={`确定物理删除日志 #${currentLog.id} 吗？此操作不可恢复。`}
                   okText="删除"
                   okButtonProps={{ danger: true }}
                   cancelText="取消"
-                  onConfirm={() => handleDelete(currentLog)}
+                  onConfirm={() => handleDelete([currentLog.id])}
                 >
-                  <Button size="small" danger>删除该日志</Button>
+                  <Button size="small" danger disabled={deleting}>删除该日志</Button>
                 </Popconfirm>
               )}
             </Space>

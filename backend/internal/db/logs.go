@@ -81,12 +81,16 @@ func jsonRawOrNil(b []byte) any {
 // ---------------------------------------------------------------------------
 
 type LogListFilter struct {
-	Limit      int
-	Offset     int
-	Model      string
-	Protocol   string
-	StatusCode int
-	Scope      LogScope
+	Limit          int
+	Offset         int
+	Model          string
+	Protocol       string
+	StatusCode     int
+	Scope          LogScope
+	RequestSearch  string
+	ResponseSearch string
+	StartTime      *time.Time
+	EndTime        *time.Time
 }
 
 func GetLogs(ctx context.Context, f LogListFilter) ([]models.APILog, error) {
@@ -165,6 +169,14 @@ func DeleteLog(ctx context.Context, id int, scope LogScope) error {
 	return nil
 }
 
+// DeleteLogs physically removes only the requested rows inside the caller's
+// scope. Missing or inaccessible IDs are ignored; repeated IDs count once.
+func DeleteLogs(ctx context.Context, ids []int, scope LogScope) (int64, error) {
+	q, args := scope.appendSQL(`DELETE FROM api_logs WHERE id = ANY($1::bigint[])`, []any{ids})
+	tag, err := mustHavePool().Exec(ctx, q, args...)
+	return tag.RowsAffected(), err
+}
+
 // DeleteLogsBySession removes every log row whose session_id matches. Returns
 // ErrNotFound when the session had no logs (so the handler can return 404).
 func DeleteLogsBySession(ctx context.Context, sessionID string, scope LogScope) (int64, error) {
@@ -179,7 +191,8 @@ func DeleteLogsBySession(ctx context.Context, sessionID string, scope LogScope) 
 	return tag.RowsAffected(), nil
 }
 
-// logFilterSQL keeps authorization and list/count predicates identical.
+// logFilterSQL keeps list and count predicates identical. Large JSON columns are
+// inspected only when their corresponding search field is supplied.
 func logFilterSQL(f LogListFilter) (string, []any) {
 	var where strings.Builder
 	scopeSQL, args := f.Scope.appendSQL("", nil)
@@ -187,6 +200,12 @@ func logFilterSQL(f LogListFilter) (string, []any) {
 	add := func(predicate string, value any) {
 		args = append(args, value)
 		where.WriteString(fmt.Sprintf(" AND "+predicate, len(args)))
+	}
+	if f.StartTime != nil {
+		add("created_at >= $%d", *f.StartTime)
+	}
+	if f.EndTime != nil {
+		add("created_at < $%d", *f.EndTime)
 	}
 	if f.Model != "" {
 		add("model ILIKE $%d", "%"+f.Model+"%")
@@ -196,6 +215,14 @@ func logFilterSQL(f LogListFilter) (string, []any) {
 	}
 	if f.StatusCode > 0 {
 		add("status_code = $%d", f.StatusCode)
+	}
+	// Treat %, _ and backslash as literal search text, not LIKE wildcards.
+	escape := strings.NewReplacer(`\`, `\\`, "%", `\%`, "_", `\_`)
+	if f.RequestSearch != "" {
+		add("request_data::text ILIKE $%d", "%"+escape.Replace(f.RequestSearch)+"%")
+	}
+	if f.ResponseSearch != "" {
+		add("response_data::text ILIKE $%d", "%"+escape.Replace(f.ResponseSearch)+"%")
 	}
 	return where.String(), args
 }

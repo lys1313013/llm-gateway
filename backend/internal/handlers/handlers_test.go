@@ -141,6 +141,7 @@ func registerTestRoutes(r *gin.Engine) {
 	r.GET("/api/logs", handlers.ListLogs)
 	r.GET("/api/logs/:id", handlers.GetLogDetail)
 	r.DELETE("/api/logs/:id", handlers.DeleteLog)
+	r.DELETE("/api/logs", handlers.DeleteLogs)
 	r.GET("/api/logs/today_stats", handlers.TodayStats)
 	r.GET("/api/stats/daily_tokens", handlers.DailyTokenStats)
 	r.GET("/api/logs/status_codes", handlers.ListStatusCodes)

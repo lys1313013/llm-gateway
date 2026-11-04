@@ -120,8 +120,8 @@ func TestMigrateOnEmptyDatabase(t *testing.T) {
 	if len(st.Pending) != 0 || len(st.ChecksumDrift) != 0 || st.Ahead {
 		t.Fatalf("迁移完不该有 pending/drift/ahead: %+v", st)
 	}
-	if len(st.Applied) != 1 {
-		t.Fatalf("版本行数 = %d, want 1", len(st.Applied))
+	if len(st.Applied) != len(migrations) {
+		t.Fatalf("版本行数 = %d, want %d", len(st.Applied), len(migrations))
 	}
 	if r := st.Applied[0]; r.Version != 1 || r.Name != "baseline" {
 		t.Fatalf("版本行内容不对: %+v", r)
@@ -172,8 +172,8 @@ func TestMigrateIsIdempotent(t *testing.T) {
 	if err := Pool.QueryRow(ctx, `SELECT count(*) FROM schema_migrations`).Scan(&n); err != nil {
 		t.Fatalf("count: %v", err)
 	}
-	if n != 1 {
-		t.Fatalf("版本行数 = %d, want 1", n)
+	if n != len(migrations) {
+		t.Fatalf("版本行数 = %d, want %d", n, len(migrations))
 	}
 	if !first.Equal(second) {
 		t.Fatalf("第二次 migrate 重写了 applied_at: %v → %v", first, second)
@@ -344,8 +344,8 @@ func TestMigrateRollsBackOnFailure(t *testing.T) {
 	if len(st.Applied) != 0 {
 		t.Fatalf("失败的迁移不该写版本行，实际 %d 条", len(st.Applied))
 	}
-	if len(st.Pending) != 1 || st.Pending[0] != 1 {
-		t.Fatalf("pending = %v, want [1]", st.Pending)
+	if len(st.Pending) != len(migrations) || st.Pending[0] != 1 {
+		t.Fatalf("pending = %v, want all %d migrations", st.Pending, len(migrations))
 	}
 }
 
@@ -373,8 +373,8 @@ func TestMigrateConcurrentRunsSerialise(t *testing.T) {
 	if err := Pool.QueryRow(ctx, `SELECT count(*) FROM schema_migrations`).Scan(&n); err != nil {
 		t.Fatalf("count: %v", err)
 	}
-	if n != 1 {
-		t.Fatalf("版本行数 = %d, want 1 —— advisory lock 没挡住重复应用", n)
+	if n != len(migrations) {
+		t.Fatalf("版本行数 = %d, want %d —— advisory lock 没挡住重复应用", n, len(migrations))
 	}
 }
 
@@ -456,4 +456,34 @@ func TestVerifySchemaMatrix(t *testing.T) {
 			t.Fatalf("错误类型 = %T, want *SchemaMismatchError", err)
 		}
 	})
+}
+
+func TestLogTimeIndexUpgradeFromV1(t *testing.T) {
+	setupScratch(t)
+	ctx := context.Background()
+	all := migrations
+	func() {
+		migrations = all[:1]
+		defer func() { migrations = all }()
+		if err := Migrate(ctx, MigrateOptions{}); err != nil {
+			t.Fatalf("migrate v1: %v", err)
+		}
+	}()
+	if _, err := Pool.Exec(ctx, `INSERT INTO api_logs (model) VALUES ('preserved-on-upgrade')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := Migrate(ctx, MigrateOptions{}); err != nil {
+		t.Fatalf("upgrade: %v", err)
+	}
+	var indexName string
+	if err := Pool.QueryRow(ctx, `SELECT to_regclass('idx_api_logs_created_at')::text`).Scan(&indexName); err != nil {
+		t.Fatalf("missing time index: %v", err)
+	}
+	var count int
+	if err := Pool.QueryRow(ctx, `SELECT count(*) FROM api_logs WHERE model = 'preserved-on-upgrade'`).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("existing log not preserved: count=%d err=%v", count, err)
+	}
+	if err := VerifySchema(ctx); err != nil {
+		t.Fatalf("schema check after upgrade: %v", err)
+	}
 }

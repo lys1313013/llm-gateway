@@ -30,6 +30,9 @@ type migration struct {
 //     而这里每个版本就是一个事务（有测试拦这个正则）。
 var migrations = []migration{
 	{version: 1, name: "baseline", stmts: baselineStmts},
+	{version: 2, name: "log_created_at_index", stmts: []statement{
+		{sql: `CREATE INDEX IF NOT EXISTS idx_api_logs_created_at ON api_logs(created_at DESC)`},
+	}},
 }
 
 // baselineStmts 是 version 1 的全部语句，顺序是硬约束，不得重排：

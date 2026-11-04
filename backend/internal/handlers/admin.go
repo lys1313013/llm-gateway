@@ -591,6 +591,25 @@ func ListLogs(c *gin.Context) {
 		StatusCode: statusCode,
 		Scope:      logScope(c),
 	}
+	filter.RequestSearch = c.Query("request_search")
+	filter.ResponseSearch = c.Query("response_search")
+	for _, field := range []struct {
+		name string
+		dest **time.Time
+	}{{"start_time", &filter.StartTime}, {"end_time", &filter.EndTime}} {
+		if raw := c.Query(field.name); raw != "" {
+			parsed, err := time.Parse(time.RFC3339Nano, raw)
+			if err != nil {
+				c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": field.name + " must be an RFC3339 timestamp with timezone"})
+				return
+			}
+			*field.dest = &parsed
+		}
+	}
+	if filter.StartTime != nil && filter.EndTime != nil && filter.StartTime.After(*filter.EndTime) {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "start_time must not be after end_time"})
+		return
+	}
 	logs, err := db.GetLogs(c.Request.Context(), filter)
 	if err != nil {
 		serverError(c, err)
@@ -640,6 +659,37 @@ func DeleteLog(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"success": true, "message": "已删除"})
+}
+
+// DeleteLogs performs a bounded batch deletion with the same role and row
+// permissions as DeleteLog. One DELETE statement makes the batch atomic.
+func DeleteLogs(c *gin.Context) {
+	middleware.RequireAdmin(c)
+	if c.IsAborted() {
+		return
+	}
+	var in struct {
+		IDs []int `json:"ids"`
+	}
+	if !bindJSON(c, &in) {
+		return
+	}
+	if len(in.IDs) == 0 || len(in.IDs) > 500 {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "ids must contain 1 to 500 positive integers"})
+		return
+	}
+	for _, id := range in.IDs {
+		if id <= 0 {
+			c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "ids must contain 1 to 500 positive integers"})
+			return
+		}
+	}
+	deleted, err := db.DeleteLogs(c.Request.Context(), in.IDs, logScope(c))
+	if err != nil {
+		serverError(c, err)
+		return
+	}
+	ok(c, gin.H{"deleted_logs": deleted})
 }
 
 // ---------------------------------------------------------------------------
