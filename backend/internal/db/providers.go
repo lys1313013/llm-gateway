@@ -16,7 +16,7 @@ var ErrNotFound = errors.New("not found")
 // Provider
 // ---------------------------------------------------------------------------
 
-const providerSelectCols = `id, name, openai_base_url, anthropic_base_url, responses_base_url, api_key, remark, quota_url, quota_format, quota_access_token, quota_refresh_token, quota_account_id, is_active, create_time, update_time`
+const providerSelectCols = `id, name, openai_base_url, anthropic_base_url, responses_base_url, api_key, remark, quota_url, quota_format, quota_access_token, quota_refresh_token, quota_account_id, is_active, create_time, update_time, openai_admin_api_key`
 
 func GetProviders(ctx context.Context) ([]models.Provider, error) {
 	rows, err := mustHavePool().Query(ctx,
@@ -121,6 +121,23 @@ func UpdateProviderQuotaTokens(ctx context.Context, id int, accessToken, refresh
 	return err
 }
 
+func UpdateProviderOpenAIAdminKey(ctx context.Context, p models.Provider, key string) error {
+	tag, err := mustHavePool().Exec(ctx, `
+		UPDATE provider
+		   SET openai_admin_api_key = NULLIF($2, ''), update_time = CURRENT_TIMESTAMP
+		 WHERE id = $1
+		   AND openai_base_url IS NOT DISTINCT FROM $3
+		   AND responses_base_url IS NOT DISTINCT FROM $4
+		   AND quota_url IS NOT DISTINCT FROM $5`, p.ID, key, p.OpenAIBaseURL, p.ResponsesBaseURL, p.QuotaURL)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 func DeleteProvider(ctx context.Context, id int) error {
 	tag, err := mustHavePool().Exec(ctx, `DELETE FROM provider WHERE id = $1`, id)
 	if err != nil {
@@ -145,7 +162,7 @@ func scanProvider(row rowScanner) (*models.Provider, error) {
 	err := row.Scan(&p.ID, &p.Name, &p.OpenAIBaseURL, &p.AnthropicBaseURL, &p.ResponsesBaseURL,
 		&p.APIKey, &p.Remark, &p.QuotaURL, &p.QuotaFormat,
 		&p.QuotaAccessToken, &p.QuotaRefreshToken, &p.QuotaAccountID,
-		&p.IsActive, &p.CreateTime, &p.UpdateTime)
+		&p.IsActive, &p.CreateTime, &p.UpdateTime, &p.OpenAIAdminAPIKey)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrNotFound
@@ -167,7 +184,7 @@ func scanProviders(rows interface {
 		if err := rows.Scan(&p.ID, &p.Name, &p.OpenAIBaseURL, &p.AnthropicBaseURL, &p.ResponsesBaseURL,
 			&p.APIKey, &p.Remark, &p.QuotaURL, &p.QuotaFormat,
 			&p.QuotaAccessToken, &p.QuotaRefreshToken, &p.QuotaAccountID,
-			&p.IsActive, &p.CreateTime, &p.UpdateTime); err != nil {
+			&p.IsActive, &p.CreateTime, &p.UpdateTime, &p.OpenAIAdminAPIKey); err != nil {
 			return nil, fmt.Errorf("scan providers: %w", err)
 		}
 		out = append(out, p)

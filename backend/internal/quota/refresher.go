@@ -2,6 +2,7 @@ package quota
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -62,10 +63,41 @@ func Global() *Fetcher {
 	return global
 }
 
+func hasQuotaURL(p models.Provider) bool {
+	return p.QuotaURL != nil && *p.QuotaURL != ""
+}
+
+func HasConfig(p models.Provider) bool {
+	return hasQuotaURL(p) || (UsesOpenAIBilling(p) && p.OpenAIAdminAPIKey != nil && *p.OpenAIAdminAPIKey != "")
+}
+
+// Cached returns a snapshot only while the OpenAI credential that produced it is current.
+func (f *Fetcher) Cached(p models.Provider) (Snapshot, bool) {
+	snap, ok := f.Cache.Get(p.ID)
+	if !ok || snap.openAIKeyDigest != openAIKeyDigest(p) {
+		return Snapshot{}, false
+	}
+	return snap, true
+}
+
+func openAIKeyDigest(p models.Provider) [sha256.Size]byte {
+	if UsesOpenAIBilling(p) && p.OpenAIAdminAPIKey != nil && *p.OpenAIAdminAPIKey != "" {
+		return sha256.Sum256([]byte(*p.OpenAIAdminAPIKey))
+	}
+	return [sha256.Size]byte{}
+}
+
 // RefreshOne fetches and caches quota for a single provider. Used both by the
 // background refresher and the on-demand POST .../refresh handler.
 func (f *Fetcher) RefreshOne(ctx context.Context, p models.Provider) {
-	if p.QuotaURL == nil || *p.QuotaURL == "" {
+	if !HasConfig(p) {
+		return
+	}
+	if UsesOpenAIBilling(p) {
+		unlock := f.lockProvider(p.ID)
+		defer unlock()
+		snap, err := f.fetchOpenAIBilling(ctx, *p.OpenAIAdminAPIKey)
+		f.cacheRefresh(p, snap, err)
 		return
 	}
 	if p.QuotaFormat == nil {
@@ -82,16 +114,7 @@ func (f *Fetcher) RefreshOne(ctx context.Context, p models.Provider) {
 	// whole request themselves and don't need api_key.
 	if pf, ok := parser.(ProviderFetcher); ok {
 		snap, err := pf.FetchProvider(ctx, f, p)
-		if err != nil {
-			slog.Warn("quota: refresh failed", "id", p.ID, "name", p.Name, "err", err)
-			prev, _ := f.Cache.Get(p.ID)
-			prev.LastError = err.Error()
-			prev.FetchedAt = time.Now()
-			f.Cache.Set(p.ID, prev)
-			return
-		}
-		f.Cache.Set(p.ID, snap)
-		slog.Info("quota: refreshed", "id", p.ID, "name", p.Name, "type", snap.DisplayType)
+		f.cacheRefresh(p, snap, err)
 		return
 	}
 
@@ -105,17 +128,21 @@ func (f *Fetcher) RefreshOne(ctx context.Context, p models.Provider) {
 	}
 
 	snap, err := f.fetchAndParse(ctx, *p.QuotaURL, *p.APIKey, parser)
+	f.cacheRefresh(p, snap, err)
+}
+
+func (f *Fetcher) cacheRefresh(p models.Provider, snap Snapshot, err error) {
 	if err != nil {
 		slog.Warn("quota: refresh failed", "id", p.ID, "name", p.Name, "err", err)
 		// Preserve the previous good snapshot's payload but mark error.
-		prev, _ := f.Cache.Get(p.ID)
-		prev.LastError = err.Error()
-		prev.FetchedAt = time.Now()
-		f.Cache.Set(p.ID, prev)
-		return
+		snap, _ = f.Cached(p)
+		snap.LastError = err.Error()
+		snap.FetchedAt = time.Now()
+	} else {
+		slog.Info("quota: refreshed", "id", p.ID, "name", p.Name, "type", snap.DisplayType)
 	}
+	snap.openAIKeyDigest = openAIKeyDigest(p)
 	f.Cache.Set(p.ID, snap)
-	slog.Info("quota: refreshed", "id", p.ID, "name", p.Name, "type", snap.DisplayType)
 }
 
 func (f *Fetcher) fetchAndParse(ctx context.Context, url, apiKey string, parser Parser) (Snapshot, error) {
@@ -140,8 +167,7 @@ func (f *Fetcher) fetchAndParse(ctx context.Context, url, apiKey string, parser 
 	return parser.Parse(body)
 }
 
-// RunRefresher drives a periodic refresh of all providers that have
-// quota_url set. Blocks until ctx is cancelled.
+// RunRefresher periodically refreshes configured providers until ctx is cancelled.
 func (f *Fetcher) RunRefresher(ctx context.Context, interval time.Duration) {
 	if interval <= 0 {
 		interval = 5 * time.Minute
@@ -170,14 +196,10 @@ func (f *Fetcher) refreshAllProviders(ctx context.Context) {
 		return
 	}
 	for _, p := range providers {
-		if p.QuotaURL == nil || *p.QuotaURL == "" {
-			continue
-		}
 		// Disabled providers keep their last cached snapshot; manual refresh
 		// (RefreshOne) is still allowed so users can check a lapsed plan.
-		if !p.IsActive {
-			continue
+		if p.IsActive {
+			f.RefreshOne(ctx, p)
 		}
-		f.RefreshOne(ctx, p)
 	}
 }

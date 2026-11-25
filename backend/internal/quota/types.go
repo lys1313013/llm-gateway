@@ -1,11 +1,15 @@
 package quota
 
-import "time"
+import (
+	"crypto/sha256"
+	"time"
+)
 
 // DisplayType identifies how the frontend should render a snapshot.
 const (
-	DisplayTypeModelRemains = "model_remains"
-	DisplayTypeBalance      = "balance"
+	DisplayTypeModelRemains  = "model_remains"
+	DisplayTypeBalance       = "balance"
+	DisplayTypeOpenAIBilling = "openai_billing"
 )
 
 // Format identifiers (the value stored in provider.quota_format).
@@ -18,13 +22,30 @@ const (
 )
 
 // Snapshot is the unified envelope returned by the cache to handlers.
-// Exactly one of Models / Balance is populated, chosen by DisplayType.
+// The payload field is chosen by DisplayType.
 type Snapshot struct {
-	DisplayType string           `json:"display_type"`
-	Models      []ModelQuota     `json:"models,omitempty"`
-	Balance     *BalanceSnapshot `json:"balance,omitempty"`
-	LastError   string           `json:"last_error,omitempty"`
-	FetchedAt   time.Time        `json:"fetched_at"`
+	DisplayType   string                 `json:"display_type"`
+	Models        []ModelQuota           `json:"models,omitempty"`
+	Balance       *BalanceSnapshot       `json:"balance,omitempty"`
+	OpenAIBilling *OpenAIBillingSnapshot `json:"openai_billing,omitempty"`
+	LastError     string                 `json:"last_error,omitempty"`
+	FetchedAt     time.Time              `json:"fetched_at"`
+
+	openAIKeyDigest [sha256.Size]byte
+}
+
+type OpenAIBillingSnapshot struct {
+	MonthUTC   string             `json:"month_utc"`
+	Costs      map[string]float64 `json:"costs,omitempty"`
+	Limit      *OpenAISpendLimit  `json:"limit,omitempty"`
+	CostError  string             `json:"cost_error,omitempty"`
+	LimitError string             `json:"limit_error,omitempty"`
+}
+
+type OpenAISpendLimit struct {
+	Currency       string `json:"currency"`
+	ThresholdCents int64  `json:"threshold_cents"`
+	Enforcement    string `json:"enforcement"`
 }
 
 // ModelQuota captures MiniMax-style per-model quota. Two parallel cycles

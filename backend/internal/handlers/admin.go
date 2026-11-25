@@ -8,7 +8,9 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
+	"unicode"
 
 	"github.com/gin-gonic/gin"
 
@@ -499,17 +501,18 @@ func ListProviderQuotas(c *gin.Context) {
 		serverError(c, err)
 		return
 	}
-	cache := quota.Global().Cache
+	fetcher := quota.Global()
 	out := make([]gin.H, 0, len(providers))
 	for _, p := range providers {
-		snap, ok := cache.Get(p.ID)
+		snap, ok := fetcher.Cached(p)
 		out = append(out, gin.H{
-			"provider_id":   p.ID,
-			"provider_name": p.Name,
-			"has_config":    p.QuotaURL != nil && *p.QuotaURL != "",
-			"is_active":     p.IsActive,
-			"snapshot":      snap,
-			"present":       ok,
+			"provider_id":    p.ID,
+			"provider_name":  p.Name,
+			"has_config":     quota.HasConfig(p),
+			"openai_billing": quota.UsesOpenAIBilling(p),
+			"is_active":      p.IsActive,
+			"snapshot":       snap,
+			"present":        ok,
 		})
 	}
 	ok(c, out)
@@ -522,7 +525,16 @@ func GetProviderQuota(c *gin.Context) {
 		return
 	}
 	id, _ := strconv.Atoi(c.Param("id"))
-	snap, cached := quota.Global().Cache.Get(id)
+	p, err := db.GetProvider(c.Request.Context(), id)
+	if err != nil {
+		serverError(c, err)
+		return
+	}
+	var snap quota.Snapshot
+	var cached bool
+	if p != nil {
+		snap, cached = quota.Global().Cached(*p)
+	}
 	if !cached {
 		c.JSON(http.StatusNotFound, gin.H{
 			"success": false,
@@ -550,15 +562,20 @@ func RefreshProviderQuota(c *gin.Context) {
 		notFound(c, "provider not found")
 		return
 	}
-	if p.QuotaURL == nil || *p.QuotaURL == "" {
+	fetcher := quota.Global()
+	if !quota.HasConfig(*p) {
+		message := "provider has no quota_url configured"
+		if quota.UsesOpenAIBilling(*p) {
+			message = "请在产商的配额面板配置 OpenAI Admin API Key"
+		}
 		c.JSON(http.StatusBadRequest, gin.H{
 			"success": false,
-			"message": "provider has no quota_url configured",
+			"message": message,
 		})
 		return
 	}
-	quota.Global().RefreshOne(c.Request.Context(), *p)
-	snap, _ := quota.Global().Cache.Get(id)
+	fetcher.RefreshOne(c.Request.Context(), *p)
+	snap, _ := fetcher.Cached(*p)
 	if snap.LastError != "" {
 		c.JSON(http.StatusBadGateway, gin.H{
 			"success":  false,
@@ -568,6 +585,56 @@ func RefreshProviderQuota(c *gin.Context) {
 		return
 	}
 	ok(c, gin.H{"provider_id": id, "snapshot": snap, "present": true})
+}
+
+func UpdateProviderOpenAIAdminKey(c *gin.Context) {
+	middleware.RequireRoot(c)
+	if c.IsAborted() {
+		return
+	}
+	key := ""
+	if c.Request.Method == http.MethodPut {
+		var input struct {
+			AdminAPIKey string `json:"admin_api_key"`
+		}
+		// Keep request parsing errors generic so a rejected credential is never echoed.
+		if err := c.ShouldBindJSON(&input); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "密钥格式无效"})
+			return
+		}
+		key = strings.TrimSpace(input.AdminAPIKey)
+		if key == "" || len(key) > 512 || strings.ContainsFunc(key, func(r rune) bool {
+			return unicode.IsSpace(r) || unicode.IsControl(r)
+		}) {
+			c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "请输入有效的 OpenAI Admin API Key"})
+			return
+		}
+	}
+	id, _ := strconv.Atoi(c.Param("id"))
+	ctx := c.Request.Context()
+	p, err := db.GetProvider(ctx, id)
+	if err != nil {
+		serverError(c, err)
+		return
+	}
+	if p == nil {
+		notFound(c, "provider not found")
+		return
+	}
+	if key != "" && !quota.UsesOpenAIBilling(*p) {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "该产商未使用 OpenAI 官方 API 账务查询"})
+		return
+	}
+	if err := db.UpdateProviderOpenAIAdminKey(ctx, *p, key); err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			c.JSON(http.StatusConflict, gin.H{"success": false, "message": "产商配置已变更，请刷新后重试"})
+			return
+		}
+		// Database diagnostics for secret writes can include bound values.
+		serverError(c, errors.New("save OpenAI Admin API Key"))
+		return
+	}
+	ok(c, gin.H{"configured": key != ""})
 }
 
 // ---------------------------------------------------------------------------

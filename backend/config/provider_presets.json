@@ -7,7 +7,7 @@
     "anthropic_base_url": "",
     "quota_url": "",
     "quota_format": "",
-    "remark": "官方 OpenAI，无需配额查询"
+    "remark": "通过组织 Admin API Key 查询本月费用和组织支出上限"
   },
   {
     "id": "anthropic",

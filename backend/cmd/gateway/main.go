@@ -283,6 +283,8 @@ func registerRoutes(r *gin.Engine) {
 	r.GET("/api/provider/quota", handlers.ListProviderQuotas)
 	r.GET("/api/provider/:id/quota", handlers.GetProviderQuota)
 	r.POST("/api/provider/:id/quota/refresh", handlers.RefreshProviderQuota)
+	r.PUT("/api/provider/:id/quota/openai-key", handlers.UpdateProviderOpenAIAdminKey)
+	r.DELETE("/api/provider/:id/quota/openai-key", handlers.UpdateProviderOpenAIAdminKey)
 
 	r.GET("/api/route", handlers.ListRoutes)
 	r.GET("/api/route/:id", handlers.GetRoute)

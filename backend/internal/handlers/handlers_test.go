@@ -25,10 +25,12 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/lys1313013/llm-gateway/backend/internal/auth"
 	"github.com/lys1313013/llm-gateway/backend/internal/config"
 	"github.com/lys1313013/llm-gateway/backend/internal/db"
 	"github.com/lys1313013/llm-gateway/backend/internal/handlers"
 	"github.com/lys1313013/llm-gateway/backend/internal/middleware"
+	"github.com/lys1313013/llm-gateway/backend/internal/quota"
 )
 
 func mustEnv(k, def string) string {
@@ -154,6 +156,8 @@ func registerTestRoutes(r *gin.Engine) {
 	r.GET("/api/provider/quota", handlers.ListProviderQuotas)
 	r.GET("/api/provider/:id/quota", handlers.GetProviderQuota)
 	r.POST("/api/provider/:id/quota/refresh", handlers.RefreshProviderQuota)
+	r.PUT("/api/provider/:id/quota/openai-key", handlers.UpdateProviderOpenAIAdminKey)
+	r.DELETE("/api/provider/:id/quota/openai-key", handlers.UpdateProviderOpenAIAdminKey)
 	r.POST("/api/provider/test/connect", handlers.ProviderConnect)
 
 	r.POST("/api/test/chat", handlers.TestChat)
@@ -586,6 +590,60 @@ func TestConcurrentLoad(t *testing.T) {
 func registerAndPromote(t *testing.T, r http.Handler, prefix string) map[string]string {
 	t.Helper()
 	return registerPromote(t, r, prefix, true)
+}
+
+func TestProviderOpenAIAdminKey(t *testing.T) {
+	r := setupRouter(t)
+	quota.InitGlobal(quota.NewFetcher())
+	ctx := t.Context()
+	root, err := db.CreateUser(ctx, fmt.Sprintf("gtest_openai_root_%d", time.Now().UnixNano()), "unused-test-hash", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = db.Pool.Exec(context.Background(), "DELETE FROM users WHERE id = $1", root.ID) })
+	token, err := auth.GenerateJWT(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootAuth := map[string]string{"Authorization": "Bearer " + token}
+	adminAuth := registerPromote(t, r, "gtest_openai_admin", false)
+	base, modelKey := "https://api.openai.com/v1", "model-test-key"
+	provider, err := db.CreateProvider(ctx, db.CreateProviderInput{
+		Name: fmt.Sprintf("gtest_openai_%d", time.Now().UnixNano()), OpenAIBaseURL: &base, APIKey: &modelKey,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.DeleteProvider(context.Background(), provider.ID) })
+	path := fmt.Sprintf("/api/provider/%d", provider.ID)
+	keyPath := path + "/quota/openai-key"
+	const secret = "synthetic-openai-admin-key"
+	payload := map[string]string{"admin_api_key": secret}
+
+	if w, _ := doJSON(t, r, http.MethodPut, keyPath, payload, adminAuth); w.Code != http.StatusForbidden {
+		t.Fatalf("non-root update returned %d", w.Code)
+	}
+	if w, _ := doJSON(t, r, http.MethodPut, keyPath, payload, rootAuth); w.Code != http.StatusOK || strings.Contains(w.Body.String(), secret) {
+		t.Fatalf("key update returned %d or echoed the credential", w.Code)
+	}
+	for _, route := range []string{path, "/api/provider", "/api/provider/quota"} {
+		w, _ := doJSON(t, r, http.MethodGet, route, nil, rootAuth)
+		if w.Code != http.StatusOK || strings.Contains(w.Body.String(), secret) {
+			t.Fatalf("%s returned %d or echoed the credential", route, w.Code)
+		}
+	}
+	stored, err := db.GetProvider(ctx, provider.ID)
+	if err != nil || stored == nil || !quota.HasConfig(*stored) || *stored.OpenAIAdminAPIKey != secret || *stored.APIKey != modelKey {
+		t.Fatal("the billing key and model key were not stored separately")
+	}
+
+	if w, _ := doJSON(t, r, http.MethodDelete, keyPath, nil, rootAuth); w.Code != http.StatusOK {
+		t.Fatalf("key removal returned %d", w.Code)
+	}
+	stored, err = db.GetProvider(ctx, provider.ID)
+	if err != nil || stored == nil || stored.OpenAIAdminAPIKey != nil || quota.HasConfig(*stored) || *stored.APIKey != modelKey {
+		t.Fatal("clearing the billing key must preserve the model key")
+	}
 }
 
 // registerPromote is registerAndPromote with control over team assignment.

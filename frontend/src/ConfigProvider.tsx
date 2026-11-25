@@ -86,10 +86,19 @@ type QuotaBalance = {
   topped_up: string
 }
 
+type OpenAIBilling = {
+  month_utc: string
+  costs?: Record<string, number>
+  limit?: { currency: string; threshold_cents: number; enforcement: string }
+  cost_error?: string
+  limit_error?: string
+}
+
 type QuotaSnapshot = {
-  display_type: 'model_remains' | 'balance' | ''
+  display_type: 'model_remains' | 'balance' | 'openai_billing' | ''
   models?: QuotaModel[]
   balance?: QuotaBalance
+  openai_billing?: OpenAIBilling
   last_error?: string
   fetched_at: string
 }
@@ -98,6 +107,7 @@ type ProviderQuotaEntry = {
   provider_id: number
   provider_name: string
   has_config: boolean
+  openai_billing?: boolean
   is_active: boolean
   present: boolean
   snapshot: QuotaSnapshot
@@ -108,7 +118,7 @@ type ProviderQuotaEntry = {
 // ---------------------------------------------------------------------------
 
 // 配额查询 format 值由预置产商携带，不在表单暴露。chatgpt 格式（ChatGPT
-// 订阅，Codex OAuth）需要用户填 token 三件套，其余格式复用 api_key。
+// 订阅，Codex OAuth）需要用户填 token 三件套。
 const QUOTA_FORMAT_CHATGPT = 'chatgpt'
 
 const QUOTA_POLL_INTERVAL_MS = 30_000
@@ -173,29 +183,42 @@ const windowLabel = (windowSec: number | undefined, fallback: string): string =>
   return `${windowSec}秒`
 }
 
-const summarizeSnapshot = (s?: QuotaSnapshot): { text: string; tone: 'success' | 'warning' | 'error' | 'default' } => {
+const summarizeSnapshot = (s?: QuotaSnapshot, showRemaining = false): { text: string; tone: 'success' | 'warning' | 'error' | 'default' } => {
   if (!s) return { text: '—', tone: 'default' }
   if (s.last_error) return { text: '拉取失败', tone: 'error' }
   if (s.display_type === 'balance' && s.balance) {
     return { text: `${s.balance.currency} ${s.balance.total}`, tone: 'success' }
   }
+  if (s.display_type === 'openai_billing' && s.openai_billing) {
+    const billing = s.openai_billing
+    return {
+      text: billing.costs ? `本月已用 ${formatOpenAICosts(billing.costs)}` : '本月费用拉取失败',
+      tone: billing.cost_error || billing.limit_error ? 'warning' : 'success',
+    }
+  }
   if (s.display_type === 'model_remains' && s.models && s.models.length > 0) {
     const agg = aggregateModels(s.models)
     const worst = Math.max(agg.interval.usedPct, agg.weeklyPresent ? agg.weekly.usedPct : 0, agg.monthly?.usedPct ?? 0)
+    const formatPercent = (usedPct: number) =>
+      `${showRemaining ? Math.min(100, Math.max(0, 100 - usedPct)) : usedPct}%`
     const iRem = formatDurationCompact(agg.interval.remainsMs)
     const wRem = formatDurationCompact(agg.weekly.remainsMs)
     const mRem = formatDurationCompact(agg.monthly?.remainsMs)
     const weeklyPart = agg.weeklyPresent
-      ? ` · ${windowLabel(agg.weekly.windowSec, '本周')} ${agg.weekly.usedPct}%${wRem ? ` ${wRem}` : ''}`
+      ? ` · ${windowLabel(agg.weekly.windowSec, '本周')} ${formatPercent(agg.weekly.usedPct)}${wRem ? ` ${wRem}` : ''}`
       : ''
-    const monthlyPart = agg.monthly ? ` · 本月 ${agg.monthly.usedPct}%${mRem ? ` ${mRem}` : ''}` : ''
+    const monthlyPart = agg.monthly ? ` · 本月 ${formatPercent(agg.monthly.usedPct)}${mRem ? ` ${mRem}` : ''}` : ''
     return {
-      text: `${windowLabel(agg.interval.windowSec, '5h')} ${agg.interval.usedPct}%${iRem ? ` ${iRem}` : ''}${weeklyPart}${monthlyPart}`,
+      text: `${windowLabel(agg.interval.windowSec, '5h')} ${formatPercent(agg.interval.usedPct)}${iRem ? ` ${iRem}` : ''}${weeklyPart}${monthlyPart}`,
       tone: worst >= 90 ? 'error' : worst >= 70 ? 'warning' : 'success',
     }
   }
   return { text: '—', tone: 'default' }
 }
+
+const billingNumber = new Intl.NumberFormat('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 4 })
+const formatOpenAICosts = (costs: Record<string, number>) =>
+  Object.entries(costs).map(([currency, amount]) => `${currency} ${billingNumber.format(amount)}`).join(' · ')
 
 // Aggregates per-model quota into a single 5h / weekly (/ monthly) view.
 // Uses the max-used-percent across models so the worst-case cycle is what
@@ -316,6 +339,8 @@ const QuotaOverviewCard = ({ entries, loading, onRefreshOne, onOpenDetail }: Ove
                       </div>
                     ) : e.snapshot?.display_type === 'model_remains' && e.snapshot.models && e.snapshot.models.length > 0 ? (
                       <DualProgressLine models={e.snapshot.models} />
+                    ) : e.snapshot?.display_type === 'openai_billing' ? (
+                      <Typography.Text>{sum.text}</Typography.Text>
                     ) : (
                       <Typography.Text type="secondary">—</Typography.Text>
                     )}
@@ -359,16 +384,23 @@ const QuotaOverviewCard = ({ entries, loading, onRefreshOne, onOpenDetail }: Ove
 type DetailProps = {
   providerId: number | null
   providerName?: string
+  openAIBilling: boolean
+  hasConfig: boolean
+  canConfigure: boolean
+  onConfigChange: () => void
   onClose: () => void
   onRefresh: (providerId: number) => Promise<void>
 }
 
-const QuotaDetailDrawer = ({ providerId, providerName, onClose, onRefresh }: DetailProps) => {
+const QuotaDetailDrawer = ({ providerId, providerName, openAIBilling, hasConfig, canConfigure, onConfigChange, onClose, onRefresh }: DetailProps) => {
   const [snapshot, setSnapshot] = useState<QuotaSnapshot | null>(null)
   const [loading, setLoading] = useState(false)
+  const [configured, setConfigured] = useState<boolean | null>(null)
+  const keySaved = configured ?? hasConfig
+  const needsOpenAIKey = openAIBilling && !keySaved
 
   const load = useCallback(async () => {
-    if (providerId == null) return
+    if (providerId == null || needsOpenAIKey) return
     setLoading(true)
     try {
       const res = await apiFetch(`/api/provider/${providerId}/quota`)
@@ -385,7 +417,7 @@ const QuotaDetailDrawer = ({ providerId, providerName, onClose, onRefresh }: Det
     } finally {
       setLoading(false)
     }
-  }, [providerId])
+  }, [providerId, needsOpenAIKey])
 
   useEffect(() => {
     // queueMicrotask 延迟到 effect 同步阶段之后执行，避免在 effect 体内同步 setState
@@ -401,12 +433,37 @@ const QuotaDetailDrawer = ({ providerId, providerName, onClose, onRefresh }: Det
       onClose={onClose}
       width={560}
       extra={
-        <Button type="primary" loading={loading} onClick={() => void onRefresh(providerId).then(load)}>
+        <Button type="primary" disabled={needsOpenAIKey} loading={loading} onClick={() => void onRefresh(providerId).then(load)}>
           立即刷新
         </Button>
       }
     >
-      {loading && !snapshot ? (
+      {openAIBilling && canConfigure && (
+        <OpenAIKeyForm
+          providerId={providerId}
+          configured={keySaved}
+          onChange={(saved) => {
+            setSnapshot(null)
+            setConfigured(saved)
+            onConfigChange()
+          }}
+        />
+      )}
+      {openAIBilling && (
+        <Space orientation="vertical" size={4} style={{ width: '100%', marginBottom: 20 }}>
+          <Typography.Text strong>API 额度余额</Typography.Text>
+          <Typography.Link
+            href="https://platform.openai.com/settings/organization/billing/overview"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            在 OpenAI 账单页查看余额和到期日
+          </Typography.Link>
+        </Space>
+      )}
+      {needsOpenAIKey ? (
+        !canConfigure && <Alert type="info" showIcon message="请联系超级管理员配置 OpenAI Admin API Key" />
+      ) : loading && !snapshot ? (
         <Skeleton active />
       ) : !snapshot ? (
         <Empty description="暂无缓存数据，请点击「立即刷新」拉取" />
@@ -416,15 +473,109 @@ const QuotaDetailDrawer = ({ providerId, providerName, onClose, onRefresh }: Det
         <BalanceView balance={snapshot.balance} />
       ) : snapshot.display_type === 'model_remains' && snapshot.models ? (
         <ModelRemainsView models={snapshot.models} />
+      ) : snapshot.display_type === 'openai_billing' && snapshot.openai_billing ? (
+        <OpenAIBillingView billing={snapshot.openai_billing} />
       ) : (
         <Empty description="未知快照类型" />
       )}
-      {snapshot && (
+      {snapshot && !needsOpenAIKey && (
         <Typography.Text type="secondary" style={{ fontSize: 12, display: 'block', marginTop: 16 }}>
           上次更新：{dayjs(snapshot.fetched_at).format('YYYY-MM-DD HH:mm:ss')}
         </Typography.Text>
       )}
     </Drawer>
+  )
+}
+
+const OpenAIKeyForm = ({ providerId, configured, onChange }: {
+  providerId: number
+  configured: boolean
+  onChange: (configured: boolean) => void
+}) => {
+  const [key, setKey] = useState('')
+  const [saving, setSaving] = useState(false)
+
+  const update = async (method: 'PUT' | 'DELETE') => {
+    if (saving || (method === 'PUT' && !key.trim())) return
+    setSaving(true)
+    try {
+      const res = await apiFetch(`/api/provider/${providerId}/quota/openai-key`, {
+        method,
+        ...(method === 'PUT' ? {
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ admin_api_key: key.trim() }),
+        } : {}),
+      })
+      const json = await res.json()
+      if (!json.success) {
+        message.error(json.message || '更新密钥失败')
+        return
+      }
+      setKey('')
+      onChange(json.data.configured)
+      message.success(method === 'PUT' ? '密钥已保存' : '密钥已清除')
+    } catch {
+      message.error('更新密钥失败')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <Space orientation="vertical" style={{ width: '100%', marginBottom: 20 }}>
+      <Typography.Text strong>OpenAI 组织 Admin API Key</Typography.Text>
+      <Space.Compact block>
+        <Input.Password
+          aria-label="OpenAI 组织 Admin API Key"
+          autoComplete="new-password"
+          placeholder={configured ? '已配置，填入新密钥可替换' : '输入组织 Admin API Key'}
+          value={key}
+          disabled={saving}
+          onChange={(event) => setKey(event.target.value)}
+          onPressEnter={() => void update('PUT')}
+        />
+        <Button type="primary" disabled={!key.trim() || saving} onClick={() => void update('PUT')}>保存</Button>
+      </Space.Compact>
+      {configured && (
+        <Popconfirm title="清除该渠道的 OpenAI Admin API Key？" onConfirm={() => update('DELETE')}>
+          <Button size="small" disabled={saving}>清除密钥</Button>
+        </Popconfirm>
+      )}
+    </Space>
+  )
+}
+
+const OpenAIBillingView = ({ billing }: { billing: OpenAIBilling }) => {
+  const { costs, limit } = billing
+  const limitAmount = limit && limit.threshold_cents / 100
+  const spent = limit && costs && Object.hasOwn(costs, limit.currency) ? costs[limit.currency] : undefined
+  const remaining = limit?.enforcement === 'enforcing' && limitAmount !== undefined && spent !== undefined
+    ? Math.max(0, limitAmount - spent)
+    : undefined
+
+  return (
+    <Space direction="vertical" size="middle" style={{ width: '100%' }}>
+      <Typography.Text type="secondary">OpenAI 组织账务 · {billing.month_utc} (UTC)</Typography.Text>
+      <Row gutter={[16, 16]}>
+        {costs && <Col span={12}><Statistic title="本月已用费用" value={formatOpenAICosts(costs)} /></Col>}
+        {limit && limitAmount !== undefined && (
+          <Col span={12}>
+            <Statistic title="组织月度支出上限" value={`${limit.currency} ${billingNumber.format(limitAmount)}`} />
+            {limit.enforcement === 'inactive' && <Typography.Text type="secondary">当前未启用强制上限</Typography.Text>}
+          </Col>
+        )}
+        {!limit && !billing.limit_error && (
+          <Col span={12}><Statistic title="组织月度支出上限" value="未设置" /></Col>
+        )}
+        {limit && remaining !== undefined && (
+          <Col span={24}>
+            <Statistic title="距组织上限还可支出（估算）" value={`${limit.currency} ${billingNumber.format(remaining)}`} />
+          </Col>
+        )}
+      </Row>
+      {billing.cost_error && <Alert type="warning" showIcon message={billing.cost_error} />}
+      {billing.limit_error && <Alert type="warning" showIcon message={billing.limit_error} />}
+    </Space>
   )
 }
 
@@ -789,6 +940,7 @@ const ConfigProvider = () => {
 
   const quotaByProviderId = (id: number): ProviderQuotaEntry | undefined =>
     quotaEntries.find((e) => e.provider_id === id)
+  const detailQuota = detailProviderId == null ? undefined : quotaByProviderId(detailProviderId)
 
   // ---- One-button connectivity test ----
   // Reads unsaved form values; the backend auto-detects which protocol
@@ -870,8 +1022,9 @@ const ConfigProvider = () => {
       width: 220,
       render: (_, record) => {
         const entry = quotaByProviderId(record.id)
+        if (entry?.openai_billing && !entry.has_config) return <Typography.Text type="secondary">待配置 Admin API Key</Typography.Text>
         if (!entry || !entry.has_config) return <Typography.Text type="secondary">未配置</Typography.Text>
-        const sum = summarizeSnapshot(entry.snapshot)
+        const sum = summarizeSnapshot(entry.snapshot, record.quota_format === 'kimi')
         return (
           <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: 2 }}>
             <Tag style={{ whiteSpace: 'normal', marginInlineEnd: 0 }} color={sum.tone === 'success' ? 'green' : sum.tone === 'warning' ? 'orange' : sum.tone === 'error' ? 'red' : 'default'}>
@@ -1126,8 +1279,13 @@ const ConfigProvider = () => {
       </Card>
 
       <QuotaDetailDrawer
+        key={detailProviderId}
         providerId={detailProviderId}
         providerName={detailProviderId != null ? data.find((p) => p.id === detailProviderId)?.name : undefined}
+        openAIBilling={detailQuota?.openai_billing === true}
+        hasConfig={detailQuota?.has_config === true}
+        canConfigure={isRoot}
+        onConfigChange={() => void fetchQuota()}
         onClose={() => setDetailProviderId(null)}
         onRefresh={handleRefreshOne}
       />

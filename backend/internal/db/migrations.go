@@ -33,6 +33,10 @@ var migrations = []migration{
 	{version: 2, name: "log_created_at_index", stmts: []statement{
 		{sql: `CREATE INDEX IF NOT EXISTS idx_api_logs_created_at ON api_logs(created_at DESC)`},
 	}},
+	{version: 3, name: "provider_openai_admin_api_key", stmts: []statement{
+		{sql: `SET LOCAL lock_timeout = '5s'`},
+		{sql: `ALTER TABLE provider ADD COLUMN openai_admin_api_key TEXT`},
+	}},
 }
 
 // baselineStmts 是 version 1 的全部语句，顺序是硬约束，不得重排：

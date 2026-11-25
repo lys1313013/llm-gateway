@@ -25,6 +25,7 @@ type Provider struct {
 	QuotaAccessToken  *string `json:"quota_access_token,omitempty"`
 	QuotaRefreshToken *string `json:"quota_refresh_token,omitempty"`
 	QuotaAccountID    *string `json:"quota_account_id,omitempty"`
+	OpenAIAdminAPIKey *string `json:"-"`
 	// IsActive gates routing (GetActiveRoutes) and the background quota
 	// refresher — disabled providers (e.g. lapsed subscription) stay in the
 	// list but receive no traffic.
