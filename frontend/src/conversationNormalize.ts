@@ -1,4 +1,4 @@
-// 对话预览的归一化逻辑：把 OpenAI / Anthropic 两种协议的 request + response
+// 对话预览的归一化逻辑：把 Chat Completions、Responses 和 Anthropic 的 request + response
 // 统一还原成 Message[] 供 ConversationPreview 渲染。
 // 本文件只含纯函数，不依赖 React / antd，方便单元测试。
 
@@ -106,8 +106,10 @@ export function normalizeOpenAIMessages(messages: unknown[]): Message[] {
         if (!p) continue
         if (p.type === 'text' || typeof p.text === 'string') {
           blocks.push({ kind: 'text', text: String(p.text ?? '') })
-        } else if (p.type === 'image_url' || p.type === 'image') {
+        } else if (p.type === 'image_url' || p.type === 'input_image' || p.type === 'image') {
           blocks.push({ kind: 'image', ...extractImageSrc(p) })
+        } else if (p.type === 'refusal' && typeof p.refusal === 'string') {
+          blocks.push({ kind: 'text', text: p.refusal })
         } else {
           blocks.push({ kind: 'unknown', raw: p })
         }
@@ -281,6 +283,52 @@ export function normalizeAnthropicResponse(resp: Record<string, unknown>): Messa
   return blocks.length > 0 ? [{ role: 'assistant', blocks }] : []
 }
 
+function normalizeResponsesItems(items: unknown[]): Message[] {
+  const messages: Message[] = []
+  for (const raw of items) {
+    const item = asObject(raw)
+    if (!item) continue
+
+    const callId = typeof item.call_id === 'string' ? item.call_id : undefined
+    switch (item.type) {
+      case 'function_call':
+      case 'custom_tool_call':
+        messages.push({
+          role: 'assistant',
+          blocks: [{ kind: 'tool_calls', calls: [{
+            name: String(item.name ?? 'unknown'),
+            args: safeStringify(item.arguments ?? item.input),
+            id: callId,
+          }] }],
+        })
+        break
+      case 'function_call_output':
+      case 'custom_tool_call_output':
+        messages.push({
+          role: 'tool',
+          blocks: [{ kind: 'tool_result', content: safeStringify(item.output), toolUseId: callId }],
+        })
+        break
+      case 'reasoning': {
+        const summary = Array.isArray(item.summary)
+          ? item.summary.map((part) => asObject(part)?.text).filter((value) => typeof value === 'string').join('\n')
+          : ''
+        if (summary) messages.push({ role: 'assistant', blocks: [{ kind: 'thinking', text: summary }] })
+        break
+      }
+      default:
+        // 简写的输入消息可以省略 type。
+        if (typeof item.role === 'string') {
+          const role = item.role === 'developer' ? 'system' : item.role
+          messages.push(...normalizeOpenAIMessages([{ ...item, role }]))
+        } else {
+          messages.push({ role: 'assistant', blocks: [{ kind: 'unknown', raw: item }] })
+        }
+    }
+  }
+  return messages
+}
+
 export function buildConversation(
   requestData: unknown,
   responseData: unknown,
@@ -289,7 +337,16 @@ export function buildConversation(
   const messages: Message[] = []
   const req = asObject(requestData)
 
-  if (req) {
+  if (req && protocol === 'responses') {
+    if (typeof req.instructions === 'string' && req.instructions.trim()) {
+      messages.push({ role: 'system', blocks: [{ kind: 'text', text: req.instructions }] })
+    }
+    if (typeof req.input === 'string' && req.input.trim()) {
+      messages.push({ role: 'user', blocks: [{ kind: 'text', text: req.input }] })
+    } else if (Array.isArray(req.input)) {
+      messages.push(...normalizeResponsesItems(req.input))
+    }
+  } else if (req) {
     // protocol 字段明确时以它为准，否则靠内容特征探测
     const isAnthropic =
       protocol === 'anthropic' ||
@@ -323,7 +380,9 @@ export function buildConversation(
       (resp.role === 'assistant' || resp.type === 'message') &&
       !Array.isArray(resp.choices)
 
-    if (isAnthropicResp) {
+    if (protocol === 'responses' && Array.isArray(resp.output)) {
+      messages.push(...normalizeResponsesItems(resp.output))
+    } else if (isAnthropicResp) {
       messages.push(...normalizeAnthropicResponse(resp))
     } else if (Array.isArray(resp.choices)) {
       messages.push(...normalizeOpenAIResponse(resp))

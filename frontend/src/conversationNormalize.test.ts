@@ -236,6 +236,38 @@ describe('buildConversation', () => {
     expect(msgs[0]).toEqual({ role: 'system', blocks: [{ kind: 'text', text: 'sys prompt' }] })
   })
 
+  it('Responses 日志把原始 input 和 output 还原为对话', () => {
+    const req = {
+      instructions: '简洁回答',
+      input: [
+        { role: 'user', content: [{ type: 'input_text', text: '你好' }] },
+        { type: 'function_call_output', call_id: 'call_1', output: '查询结果' },
+      ],
+    }
+    const resp = {
+      output: [
+        { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '收到' }] },
+        { type: 'function_call', call_id: 'call_2', name: 'lookup', arguments: '{"id":1}' },
+      ],
+    }
+
+    expect(buildConversation(req, resp, 'responses')).toEqual([
+      { role: 'system', blocks: [{ kind: 'text', text: '简洁回答' }] },
+      { role: 'user', blocks: [{ kind: 'text', text: '你好' }] },
+      { role: 'tool', blocks: [{ kind: 'tool_result', content: '查询结果', toolUseId: 'call_1' }] },
+      { role: 'assistant', blocks: [{ kind: 'text', text: '收到' }] },
+      { role: 'assistant', blocks: [{ kind: 'tool_calls', calls: [{ name: 'lookup', args: '{"id":1}', id: 'call_2' }] }] },
+    ])
+  })
+
+  it('Responses 日志兼容字符串 input 和旧版流式聚合结果', () => {
+    const resp = { role: 'assistant', content: '旧流式响应' }
+    expect(buildConversation({ input: '提示' }, resp, 'responses')).toEqual([
+      { role: 'user', blocks: [{ kind: 'text', text: '提示' }] },
+      { role: 'assistant', blocks: [{ kind: 'text', text: '旧流式响应' }] },
+    ])
+  })
+
   it('空 request/response 返回空数组', () => {
     expect(buildConversation(null, null)).toEqual([])
   })
