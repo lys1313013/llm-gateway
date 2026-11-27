@@ -50,7 +50,7 @@ func EstimateTokens(text, model string) int {
 	}
 	enc := getEncoder(model)
 	if enc == nil {
-		return max1(len(text)/3)
+		return max1(len(text) / 3)
 	}
 	return len(enc.Encode(text, nil, nil))
 }
@@ -207,7 +207,27 @@ func flattenOpenAICompletion(resp any) string {
 		fb, _ := json.Marshal(fc)
 		b = append(b, fb...)
 	}
-	// standard non-streaming response
+	// Responses API output, including the response object from a terminal SSE event.
+	if output, ok := m["output"].([]any); ok {
+		for _, raw := range output {
+			item, _ := raw.(map[string]any)
+			switch item["type"] {
+			case "message":
+				content, _ := item["content"].([]any)
+				for _, rawPart := range content {
+					part, _ := rawPart.(map[string]any)
+					text, _ := part["text"].(string)
+					refusal, _ := part["refusal"].(string)
+					b = append(b, text...)
+					b = append(b, refusal...)
+				}
+			case "function_call", "custom_tool_call":
+				call, _ := json.Marshal(item)
+				b = append(b, call...)
+			}
+		}
+	}
+	// standard Chat Completions response
 	if choices, ok := m["choices"].([]any); ok && len(choices) > 0 {
 		if choice, ok := choices[0].(map[string]any); ok {
 			if msg, ok := choice["message"].(map[string]any); ok {

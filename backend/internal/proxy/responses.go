@@ -1,7 +1,7 @@
 package proxy
 
 import (
-	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -69,21 +69,21 @@ func HandleResponses(ctx context.Context, requestData []byte, cfg models.ProxyCo
 		body, _ := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
 		_ = db.InsertLog(ctx, db.InsertLogInput{
-			Model:           strPtr(modelFromRequest(probe, cfg.Model)),
-			ProviderID:      cfg.ProviderID,
-			ProviderName:    strPtrOrNil(cfg.ProviderName),
-			IsStream:        isStream,
-			StatusCode:      resp.StatusCode,
-			ProcessingTimeMs: int(time.Since(start).Milliseconds()),
-			TargetURL:       strPtr(cfg.TargetURL),
-			RequestData:     requestData,
-			ResponseData:    body,
-			RequestHeaders:  hdrpkg.ToJSON(cfg.RequestHeaders),
-			ResponseHeaders: hdrpkg.ToJSON(hdrpkg.FromHTTPHeader(resp.Header)),
-			ErrorMessage:    strPtr(fmt.Sprintf("Target API returned error: %d", resp.StatusCode)),
-			Protocol:        strPtr(cfg.Protocol),
-			SessionID:       strPtrOrNil(cfg.SessionID),
-			UserID:         intPtrOrNil(cfg.UserID),
+			Model:              strPtr(modelFromRequest(probe, cfg.Model)),
+			ProviderID:         cfg.ProviderID,
+			ProviderName:       strPtrOrNil(cfg.ProviderName),
+			IsStream:           isStream,
+			StatusCode:         resp.StatusCode,
+			ProcessingTimeMs:   int(time.Since(start).Milliseconds()),
+			TargetURL:          strPtr(cfg.TargetURL),
+			RequestData:        requestData,
+			ResponseData:       body,
+			RequestHeaders:     hdrpkg.ToJSON(cfg.RequestHeaders),
+			ResponseHeaders:    hdrpkg.ToJSON(hdrpkg.FromHTTPHeader(resp.Header)),
+			ErrorMessage:       strPtr(fmt.Sprintf("Target API returned error: %d", resp.StatusCode)),
+			Protocol:           strPtr(cfg.Protocol),
+			SessionID:          strPtrOrNil(cfg.SessionID),
+			UserID:             intPtrOrNil(cfg.UserID),
 			LastMessagePreview: extractLastMessagePreview(requestData),
 		})
 		return resp.StatusCode, nil, io.NopCloser(strings.NewReader(string(body))), false, nil
@@ -147,8 +147,8 @@ func HandleResponses(ctx context.Context, requestData []byte, cfg models.ProxyCo
 		Protocol:                 strPtr(cfg.Protocol),
 		UsageData:                norm.Raw,
 		SessionID:                strPtrOrNil(cfg.SessionID),
-		UserID:         intPtrOrNil(cfg.UserID),
-		LastMessagePreview: extractLastMessagePreview(requestData),
+		UserID:                   intPtrOrNil(cfg.UserID),
+		LastMessagePreview:       extractLastMessagePreview(requestData),
 	})
 
 	return resp.StatusCode, nil, io.NopCloser(strings.NewReader(string(body))), false, nil
@@ -239,8 +239,8 @@ func (s *responsesStreamer) finalize() {
 		Protocol:                 strPtr(s.protocol),
 		UsageData:                norm.Raw,
 		SessionID:                strPtrOrNil(s.sessionID),
-		UserID:         intPtrOrNil(s.userID),
-		LastMessagePreview: extractLastMessagePreview(s.requestData),
+		UserID:                   intPtrOrNil(s.userID),
+		LastMessagePreview:       extractLastMessagePreview(s.requestData),
 	})
 }
 
@@ -254,29 +254,28 @@ type responsesEvent struct {
 
 func (s *responsesStreamer) collectEvents() []responsesEvent {
 	var out []responsesEvent
-	scanner := bufio.NewScanner(strings.NewReader(string(s.pending)))
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	var currentEvent string
-	for scanner.Scan() {
-		line := scanner.Text()
-		if line == "" {
+	for rawLine := range bytes.Lines(s.pending) {
+		line := bytes.TrimRight(rawLine, "\r\n")
+		if len(line) == 0 {
 			// blank line = event boundary
 			currentEvent = ""
 			continue
 		}
-		if strings.HasPrefix(line, "event:") {
-			currentEvent = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+		if event, ok := bytes.CutPrefix(line, []byte("event:")); ok {
+			currentEvent = string(bytes.TrimSpace(event))
 			continue
 		}
-		if !strings.HasPrefix(line, "data:") {
+		data, ok := bytes.CutPrefix(line, []byte("data:"))
+		if !ok {
 			continue
 		}
-		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if payload == "" || payload == "[DONE]" {
+		payload := bytes.TrimSpace(data)
+		if len(payload) == 0 || bytes.Equal(payload, []byte("[DONE]")) {
 			continue
 		}
 		var m map[string]any
-		if err := json.Unmarshal([]byte(payload), &m); err == nil {
+		if err := json.Unmarshal(payload, &m); err == nil {
 			// Fall back to type field if event name not set
 			ev := currentEvent
 			if ev == "" {
@@ -290,15 +289,9 @@ func (s *responsesStreamer) collectEvents() []responsesEvent {
 	return out
 }
 
-// aggregateResponsesStream turns a slice of Responses SSE events into the
-// same shape we write to api_logs.response_data for non-streaming calls:
-//
-//	{
-//	  "role": "assistant",
-//	  "content": "...",
-//	  "tool_calls": [...],
-//	  "usage": {...}
-//	}
+// aggregateResponsesStream preserves the upstream response object when the
+// terminal event carries output. Delta aggregation covers interrupted streams
+// and upstreams that omit output from the terminal event.
 func aggregateResponsesStream(events []responsesEvent) map[string]any {
 	agg := map[string]any{
 		"role":    "assistant",
@@ -313,7 +306,7 @@ func aggregateResponsesStream(events []responsesEvent) map[string]any {
 	}
 	var toolCalls []toolAcc
 	toolIdx := -1
-	var usage map[string]any
+	var terminalResponse map[string]any
 
 	for _, ev := range events {
 		switch ev.event {
@@ -361,15 +354,19 @@ func aggregateResponsesStream(events []responsesEvent) map[string]any {
 			}
 		case "response.output_text.done":
 			// text is already aggregated via deltas
-		case "response.completed":
+		case "response.completed", "response.incomplete", "response.failed":
 			if r, ok := ev.payload["response"].(map[string]any); ok {
-				if u, ok := r["usage"].(map[string]any); ok {
-					usage = u
+				if output, ok := r["output"].([]any); ok && len(output) > 0 {
+					return r
 				}
+				terminalResponse = r
 			}
 		}
 	}
 
+	if terminalResponse != nil && agg["content"] == "" && len(toolCalls) == 0 {
+		return terminalResponse
+	}
 	if len(toolCalls) > 0 {
 		raw := make([]any, 0, len(toolCalls))
 		for _, tc := range toolCalls {
@@ -384,7 +381,7 @@ func aggregateResponsesStream(events []responsesEvent) map[string]any {
 		}
 		agg["tool_calls"] = raw
 	}
-	if usage != nil {
+	if usage, ok := terminalResponse["usage"].(map[string]any); ok {
 		agg["usage"] = usage
 	}
 	return agg
