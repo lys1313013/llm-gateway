@@ -563,9 +563,9 @@ const LogViewer = () => {
 
       <Modal
         title={
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', paddingRight: 32 }}>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center', justifyContent: 'space-between', paddingRight: 32 }}>
             <span>{`日志详情 - ID: ${currentLog?.id ?? ''}`}</span>
-            <Space>
+            <Space wrap>
               {currentLog?.session_id && (
                 <Button
                   size="small"
@@ -598,11 +598,18 @@ const LogViewer = () => {
         open={modalVisible}
         onCancel={() => setModalVisible(false)}
         footer={null}
-        width="min(96vw, 1720px)"
-        style={{ top: 12 }}
+        width="100%"
+        style={{ top: 0, maxWidth: 'none', height: '100dvh', margin: 0 }}
         styles={{
+          container: {
+            display: 'flex',
+            flexDirection: 'column',
+            height: '100%',
+            borderRadius: 0,
+          },
           body: {
-            maxHeight: 'calc(94vh - 88px)',
+            flex: 1,
+            minHeight: 0,
             overflowY: 'auto',
             paddingTop: 12,
           },
