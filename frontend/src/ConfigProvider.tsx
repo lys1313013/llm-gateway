@@ -172,6 +172,8 @@ const quotaStatusColor = (pct: number): string => {
   return '#22C55E'
 }
 
+const remainingQuotaPercent = (usedPct: number): number => Math.min(100, Math.max(0, 100 - usedPct))
+
 // 周期标签：上游声明了窗口长度（windowSec）就用真实长度（如 ChatGPT Pro
 // 的主窗口不是 5h），否则回退到该槽位的默认叫法。
 const windowLabel = (windowSec: number | undefined, fallback: string): string => {
@@ -200,7 +202,7 @@ const summarizeSnapshot = (s?: QuotaSnapshot, showRemaining = false): { text: st
     const agg = aggregateModels(s.models)
     const worst = Math.max(agg.interval.usedPct, agg.weeklyPresent ? agg.weekly.usedPct : 0, agg.monthly?.usedPct ?? 0)
     const formatPercent = (usedPct: number) =>
-      `${showRemaining ? Math.min(100, Math.max(0, 100 - usedPct)) : usedPct}%`
+      showRemaining ? `剩余 ${remainingQuotaPercent(usedPct)}%` : `${usedPct}%`
     const iRem = formatDurationCompact(agg.interval.remainsMs)
     const wRem = formatDurationCompact(agg.weekly.remainsMs)
     const mRem = formatDurationCompact(agg.monthly?.remainsMs)
@@ -286,12 +288,13 @@ const aggregateModels = (models: QuotaModel[]): AggregatedQuota => {
 
 type OverviewProps = {
   entries: ProviderQuotaEntry[]
+  kimiProviderIds: ReadonlySet<number>
   loading: boolean
   onRefreshOne: (providerId: number) => Promise<void>
   onOpenDetail: (providerId: number) => void
 }
 
-const QuotaOverviewCard = ({ entries, loading, onRefreshOne, onOpenDetail }: OverviewProps) => {
+const QuotaOverviewCard = ({ entries, kimiProviderIds, loading, onRefreshOne, onOpenDetail }: OverviewProps) => {
   const { isDark } = useTheme()
   // 停用的产商不参与统计与展示；一个启用的都没有时整张卡不渲染
   const configured = entries.filter((e) => e.has_config && e.is_active)
@@ -338,7 +341,7 @@ const QuotaOverviewCard = ({ entries, loading, onRefreshOne, onOpenDetail }: Ove
                         {e.snapshot.balance.currency} {e.snapshot.balance.total}
                       </div>
                     ) : e.snapshot?.display_type === 'model_remains' && e.snapshot.models && e.snapshot.models.length > 0 ? (
-                      <DualProgressLine models={e.snapshot.models} />
+                      <DualProgressLine models={e.snapshot.models} showRemaining={kimiProviderIds.has(e.provider_id)} />
                     ) : e.snapshot?.display_type === 'openai_billing' ? (
                       <Typography.Text>{sum.text}</Typography.Text>
                     ) : (
@@ -627,14 +630,20 @@ const ModelRemainsView = ({ models }: { models: QuotaModel[] }) => {
   )
 }
 
-const CycleLine = ({ label, pct, remainsMs }: { label: string; pct: number; remainsMs?: number }) => {
+const CycleLine = ({ label, usedPct, remainsMs, showRemaining }: {
+  label: string
+  usedPct: number
+  remainsMs?: number
+  showRemaining: boolean
+}) => {
   const rem = formatDurationCompact(remainsMs)
+  const pct = showRemaining ? remainingQuotaPercent(usedPct) : usedPct
   return (
     <>
       <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 2 }}>
         <Typography.Text type="secondary" style={{ fontSize: 11 }}>{label}</Typography.Text>
         <Typography.Text style={{ fontSize: 11 }}>
-          {pct}%
+          {showRemaining ? '剩余 ' : ''}{pct}%
           {rem && (
             <Typography.Text type="secondary" style={{ fontSize: 11, marginLeft: 6 }}>
               <ClockCircleOutlined style={{ marginRight: 2 }} />
@@ -643,24 +652,24 @@ const CycleLine = ({ label, pct, remainsMs }: { label: string; pct: number; rema
           )}
         </Typography.Text>
       </div>
-      <Progress percent={pct} strokeColor={quotaStatusColor(pct)} size="small" showInfo={false} />
+      <Progress percent={pct} strokeColor={quotaStatusColor(usedPct)} size="small" showInfo={false} />
     </>
   )
 }
 
-const DualProgressLine = ({ models }: { models: QuotaModel[] }) => {
+const DualProgressLine = ({ models, showRemaining }: { models: QuotaModel[]; showRemaining: boolean }) => {
   const agg = aggregateModels(models)
   return (
     <div>
-      <CycleLine label={windowLabel(agg.interval.windowSec, '5h')} pct={agg.interval.usedPct} remainsMs={agg.interval.remainsMs} />
+      <CycleLine label={windowLabel(agg.interval.windowSec, '5h')} usedPct={agg.interval.usedPct} remainsMs={agg.interval.remainsMs} showRemaining={showRemaining} />
       {agg.weeklyPresent && (
         <div style={{ marginTop: 6 }}>
-          <CycleLine label={windowLabel(agg.weekly.windowSec, '本周')} pct={agg.weekly.usedPct} remainsMs={agg.weekly.remainsMs} />
+          <CycleLine label={windowLabel(agg.weekly.windowSec, '本周')} usedPct={agg.weekly.usedPct} remainsMs={agg.weekly.remainsMs} showRemaining={showRemaining} />
         </div>
       )}
       {agg.monthly && (
         <div style={{ marginTop: 6 }}>
-          <CycleLine label="本月" pct={agg.monthly.usedPct} remainsMs={agg.monthly.remainsMs} />
+          <CycleLine label="本月" usedPct={agg.monthly.usedPct} remainsMs={agg.monthly.remainsMs} showRemaining={showRemaining} />
         </div>
       )}
     </div>
@@ -940,6 +949,7 @@ const ConfigProvider = () => {
 
   const quotaByProviderId = (id: number): ProviderQuotaEntry | undefined =>
     quotaEntries.find((e) => e.provider_id === id)
+  const kimiProviderIds = new Set(data.filter((p) => p.quota_format === 'kimi').map((p) => p.id))
   const detailQuota = detailProviderId == null ? undefined : quotaByProviderId(detailProviderId)
 
   // ---- One-button connectivity test ----
@@ -1024,18 +1034,11 @@ const ConfigProvider = () => {
         const entry = quotaByProviderId(record.id)
         if (entry?.openai_billing && !entry.has_config) return <Typography.Text type="secondary">待配置 Admin API Key</Typography.Text>
         if (!entry || !entry.has_config) return <Typography.Text type="secondary">未配置</Typography.Text>
-        const sum = summarizeSnapshot(entry.snapshot, record.quota_format === 'kimi')
+        const sum = summarizeSnapshot(entry.snapshot, kimiProviderIds.has(record.id))
         return (
-          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: 2 }}>
-            <Tag style={{ whiteSpace: 'normal', marginInlineEnd: 0 }} color={sum.tone === 'success' ? 'green' : sum.tone === 'warning' ? 'orange' : sum.tone === 'error' ? 'red' : 'default'}>
-              {sum.text}
-            </Tag>
-            {entry.snapshot?.fetched_at && (
-              <Typography.Text type="secondary" style={{ fontSize: 11, whiteSpace: 'nowrap' }}>
-                {dayjs(entry.snapshot.fetched_at).format('HH:mm:ss')}
-              </Typography.Text>
-            )}
-          </div>
+          <Tag style={{ whiteSpace: 'normal', marginInlineEnd: 0 }} color={sum.tone === 'success' ? 'green' : sum.tone === 'warning' ? 'orange' : sum.tone === 'error' ? 'red' : 'default'}>
+            {sum.text}
+          </Tag>
         )
       },
     },
@@ -1072,6 +1075,7 @@ const ConfigProvider = () => {
     <>
       <QuotaOverviewCard
         entries={quotaEntries}
+        kimiProviderIds={kimiProviderIds}
         loading={quotaLoading}
         onRefreshOne={handleRefreshOne}
         onOpenDetail={setDetailProviderId}
