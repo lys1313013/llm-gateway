@@ -764,8 +764,8 @@ const SessionDetail = ({ sessionId }: Props) => {
               </Descriptions.Item>
               <Descriptions.Item label="Tokens">
                 <Space orientation="vertical" size={0}>
-                  <Text><strong>输入（未命中缓存）:</strong> {currentLog.prompt_tokens ?? '-'}</Text>
-                  <Text><strong>输入（命中缓存）:</strong> {currentLog.cache_read_input_tokens ?? '-'}</Text>
+                  <Text><strong>输入总计:</strong> {currentLog.prompt_tokens ?? '-'}</Text>
+                  <Text><strong>其中缓存命中:</strong> {currentLog.cache_read_input_tokens ?? '-'}</Text>
                   <Text><strong>输出:</strong> {currentLog.completion_tokens ?? '-'}</Text>
                   <Text><strong>总计:</strong> {currentLog.total_tokens ?? '-'}</Text>
                   <Text><strong>缓存创建:</strong> {currentLog.cache_creation_input_tokens ?? '-'}</Text>

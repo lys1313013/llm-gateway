@@ -2,6 +2,28 @@ body {
   margin: 0;
 }
 
+.log-token-usage {
+  margin: 0;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+}
+
+.log-token-usage > div {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.log-token-usage dt {
+  color: var(--ant-color-text-secondary);
+}
+
+.log-token-usage dd {
+  margin: 0;
+}
+
 .sidebar-brand {
   display: flex;
   align-items: center;

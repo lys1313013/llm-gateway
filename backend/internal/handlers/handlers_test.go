@@ -1309,20 +1309,23 @@ func TestLogDetailAndDelete(t *testing.T) {
 	}
 	userID := int(me["data"].(map[string]any)["id"].(float64))
 
-	// Insert a log row directly so we have something to query
+	// Older Responses logs saved the original hit count in usage_data only.
 	ctx := context.Background()
 	suffix := time.Now().UnixNano()
 	model := fmt.Sprintf("gtest-model-%d", suffix)
+	zero := 0
 	t.Cleanup(func() {
 		db.Pool.Exec(context.Background(), "DELETE FROM api_logs WHERE model = $1", model)
 	})
 	if err := db.InsertLog(ctx, db.InsertLogInput{
-		UserID:           &userID,
-		Model:            &model,
-		IsStream:         false,
-		StatusCode:       200,
-		ProcessingTimeMs: 42,
-		Protocol:         strPtrLocal("openai"),
+		UserID:               &userID,
+		Model:                &model,
+		IsStream:             false,
+		StatusCode:           200,
+		ProcessingTimeMs:     42,
+		Protocol:             strPtrLocal("responses"),
+		CacheReadInputTokens: &zero,
+		UsageData:            []byte(`{"input_tokens":1536,"input_tokens_details":{"cached_tokens":1024},"output_tokens":8}`),
 	}); err != nil {
 		t.Fatalf("insert test log: %v", err)
 	}
@@ -1337,11 +1340,17 @@ func TestLogDetailAndDelete(t *testing.T) {
 		t.Fatal("expected at least one log")
 	}
 	logID := int(logs[0].(map[string]any)["id"].(float64))
+	if cached := logs[0].(map[string]any)["cache_read_input_tokens"]; cached != float64(1024) {
+		t.Fatalf("list cached tokens = %v, want 1024", cached)
+	}
 
 	// Get detail
-	w, _ = doJSON(t, r, "GET", fmt.Sprintf("/api/logs/%d", logID), nil, auth)
+	w, detail := doJSON(t, r, "GET", fmt.Sprintf("/api/logs/%d", logID), nil, auth)
 	if w.Code != 200 {
 		t.Fatalf("get log detail: %d", w.Code)
+	}
+	if cached := detail["data"].(map[string]any)["cache_read_input_tokens"]; cached != float64(1024) {
+		t.Fatalf("detail cached tokens = %v, want 1024", cached)
 	}
 
 	// Delete

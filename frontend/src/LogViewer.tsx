@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Button, Card, Col, DatePicker, Descriptions, Input, Modal, Popconfirm, Row, Select, Space, Statistic, Table, Tag, Tooltip, Typography, message } from 'antd'
 import type { TableColumnsType } from 'antd'
-import { ClusterOutlined } from '@ant-design/icons'
+import { ClusterOutlined, DeleteOutlined, EyeOutlined } from '@ant-design/icons'
 import dayjs from 'dayjs'
 import type { Dayjs } from 'dayjs'
 import JsonViewer from './JsonViewer'
@@ -320,35 +320,17 @@ const LogViewer = () => {
         },
       },
       {
-        title: '输入 Token',        dataIndex: 'prompt_tokens',
-        key: 'prompt_tokens',
-        width: 90,
-        align: 'right',
-        render: (v?: number | null) => v ?? '-',
-      },
-      {
-        title: '输入（命中缓存）',
-        dataIndex: 'cache_read_input_tokens',
-        key: 'cache_read_input_tokens',
-        width: 90,
-        align: 'right',
-        render: (v?: number | null) => v ?? '-',
-      },
-      {
-        title: '输出 Token',
-        dataIndex: 'completion_tokens',
-        key: 'completion_tokens',
-        width: 90,
-        align: 'right',
-        render: (v?: number | null) => v ?? '-',
-      },
-      {
-        title: '总 Token',
-        dataIndex: 'total_tokens',
-        key: 'total_tokens',
-        width: 90,
-        align: 'right',
-        render: (v?: number | null) => v ?? '-',
+        title: 'Token 用量',
+        key: 'token_usage',
+        width: 120,
+        render: (_, record) => (
+          <dl className="log-token-usage">
+            <div><dt>输入</dt><dd>{record.prompt_tokens ?? '-'}</dd></div>
+            <div><dt>缓存命中</dt><dd>{record.cache_read_input_tokens ?? '-'}</dd></div>
+            <div><dt>输出</dt><dd>{record.completion_tokens ?? '-'}</dd></div>
+            <div><dt>总计</dt><dd>{record.total_tokens ?? '-'}</dd></div>
+          </dl>
+        ),
       },
       {
         title: 'Token/s',
@@ -404,12 +386,18 @@ const LogViewer = () => {
       {
         title: '操作',
         key: 'action',
-        width: 160,
+        width: 72,
+        align: 'center',
         render: (_, record) => (
           <Space size={4}>
-            <Button type="link" size="small" onClick={() => handleViewDetails(record)}>
-              查看详情
-            </Button>
+            <Button
+              type="text"
+              size="small"
+              icon={<EyeOutlined />}
+              title="查看详情"
+              aria-label="查看详情"
+              onClick={() => handleViewDetails(record)}
+            />
             {canDelete && <Popconfirm
               title={`确定物理删除日志 #${record.id} 吗？此操作不可恢复。`}
               okText="删除"
@@ -417,7 +405,15 @@ const LogViewer = () => {
               cancelText="取消"
               onConfirm={() => handleDelete([record.id])}
             >
-              <Button type="link" size="small" danger disabled={deleting}>删除</Button>
+              <Button
+                type="text"
+                size="small"
+                danger
+                disabled={deleting}
+                icon={<DeleteOutlined />}
+                title="删除日志"
+                aria-label="删除日志"
+              />
             </Popconfirm>}
           </Space>
         ),
@@ -549,9 +545,9 @@ const LogViewer = () => {
         )}
         <Table
           size="small"
-          components={{
-            header: { cell: (props: React.ThHTMLAttributes<HTMLTableCellElement>) => <th {...props} style={{ ...props.style, fontSize: 12 }} /> },
-            body:   { cell: (props: React.TdHTMLAttributes<HTMLTableCellElement>) => <td {...props} style={{ ...props.style, fontSize: 12 }} /> },
+          styles={{
+            header: { cell: { fontSize: 12, textAlign: 'center' } },
+            body: { cell: { fontSize: 12 } },
           }}
           columns={columns}
           dataSource={logs}
@@ -657,8 +653,8 @@ const LogViewer = () => {
               </Descriptions.Item>
               <Descriptions.Item label="Tokens">
                 <Space orientation="vertical" size={0}>
-                  <Text><strong>输入（未命中缓存）:</strong> {currentLog.prompt_tokens ?? '-'}</Text>
-                  <Text><strong>输入（命中缓存）:</strong> {currentLog.cache_read_input_tokens ?? '-'}</Text>
+                  <Text><strong>输入总计:</strong> {currentLog.prompt_tokens ?? '-'}</Text>
+                  <Text><strong>其中缓存命中:</strong> {currentLog.cache_read_input_tokens ?? '-'}</Text>
                   <Text><strong>输出:</strong> {currentLog.completion_tokens ?? '-'}</Text>
                   <Text><strong>总计:</strong> {currentLog.total_tokens ?? '-'}</Text>
                   <Text><strong>缓存创建:</strong> {currentLog.cache_creation_input_tokens ?? '-'}</Text>

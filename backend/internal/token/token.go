@@ -84,29 +84,33 @@ func NormalizeUsage(raw json.RawMessage) *models.NormalizedUsage {
 	}
 	out := &models.NormalizedUsage{Raw: raw}
 	if v, ok := u["input_tokens"]; ok {
-		// Anthropic
-		out.PromptTokens = asInt(v) + asInt(u["cache_creation_input_tokens"]) + asInt(u["cache_read_input_tokens"])
+		out.PromptTokens = asInt(v)
 		out.CompletionTokens = asInt(u["output_tokens"])
-		out.TotalTokens = out.PromptTokens + out.CompletionTokens
-		out.CacheCreationInputTokens = asInt(u["cache_creation_input_tokens"])
-		out.CacheReadInputTokens = asInt(u["cache_read_input_tokens"])
-		return out
-	}
-	if v, ok := u["prompt_tokens"]; ok {
-		// OpenAI
+		if details, ok := u["input_tokens_details"].(map[string]any); ok {
+			// Responses includes cached reads in input_tokens.
+			out.CacheReadInputTokens = asInt(details["cached_tokens"])
+		} else {
+			// Anthropic reports cache writes and reads separately from input_tokens.
+			out.CacheCreationInputTokens = asInt(u["cache_creation_input_tokens"])
+			out.CacheReadInputTokens = asInt(u["cache_read_input_tokens"])
+			out.PromptTokens += out.CacheCreationInputTokens + out.CacheReadInputTokens
+		}
+	} else if v, ok := u["prompt_tokens"]; ok {
+		// Chat Completions also includes cached reads in prompt_tokens.
 		out.PromptTokens = asInt(v)
 		out.CompletionTokens = asInt(u["completion_tokens"])
-		if t, ok := u["total_tokens"]; ok {
-			out.TotalTokens = asInt(t)
-		} else {
-			out.TotalTokens = out.PromptTokens + out.CompletionTokens
-		}
 		if pd, ok := u["prompt_tokens_details"].(map[string]any); ok {
 			out.CacheReadInputTokens = asInt(pd["cached_tokens"])
 		}
-		return out
+	} else {
+		return nil
 	}
-	return nil
+	if total, ok := u["total_tokens"].(float64); ok {
+		out.TotalTokens = int(total)
+	} else {
+		out.TotalTokens = out.PromptTokens + out.CompletionTokens
+	}
+	return out
 }
 
 func asInt(v any) int {

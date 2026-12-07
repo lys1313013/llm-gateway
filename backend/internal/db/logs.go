@@ -9,6 +9,7 @@ import (
 
 	"github.com/lys1313013/llm-gateway/backend/internal/config"
 	"github.com/lys1313013/llm-gateway/backend/internal/models"
+	"github.com/lys1313013/llm-gateway/backend/internal/token"
 )
 
 // ---------------------------------------------------------------------------
@@ -429,6 +430,19 @@ func GetDistinctStatusCodes(ctx context.Context, scope LogScope) ([]int, error) 
 // Scanners
 // ---------------------------------------------------------------------------
 
+// Older Responses logs stored zero cache reads but retained the upstream usage.
+func restoreResponsesCacheHits(l *models.APILog) {
+	if l.Protocol == nil || *l.Protocol != "responses" || len(l.UsageData) == 0 {
+		return
+	}
+	if l.CacheReadInputTokens != nil && *l.CacheReadInputTokens != 0 {
+		return
+	}
+	if usage := token.NormalizeUsage(l.UsageData); usage != nil && usage.CacheReadInputTokens > 0 {
+		l.CacheReadInputTokens = &usage.CacheReadInputTokens
+	}
+}
+
 func scanLog(row rowScanner) (*models.APILog, error) {
 	var l models.APILog
 	err := row.Scan(
@@ -445,6 +459,7 @@ func scanLog(row rowScanner) (*models.APILog, error) {
 	if err != nil {
 		return nil, err
 	}
+	restoreResponsesCacheHits(&l)
 	return &l, nil
 }
 
@@ -469,6 +484,7 @@ func scanLogs(rows interface {
 		); err != nil {
 			return nil, err
 		}
+		restoreResponsesCacheHits(&l)
 		out = append(out, l)
 	}
 	if err := rows.Err(); err != nil {
