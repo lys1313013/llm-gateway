@@ -83,6 +83,7 @@ func HandleAnthropic(ctx context.Context, requestData []byte, cfg models.ProxyCo
 			Protocol:           strPtr(cfg.Protocol),
 			SessionID:          strPtrOrNil(cfg.SessionID),
 			UserID:             intPtrOrNil(cfg.UserID),
+			APIKeyID:           intPtrOrNil(cfg.ClientAPIKeyID),
 			LastMessagePreview: extractLastMessagePreview(requestData),
 		})
 
@@ -104,6 +105,7 @@ func HandleAnthropic(ctx context.Context, requestData []byte, cfg models.ProxyCo
 			responseHeaders: hdrpkg.FromHTTPHeader(resp.Header),
 			sessionID:       cfg.SessionID,
 			userID:          cfg.UserID,
+			clientAPIKeyID:  cfg.ClientAPIKeyID,
 		}
 		return resp.StatusCode, resp.Header, streamer, true, nil
 	}
@@ -145,6 +147,7 @@ func HandleAnthropic(ctx context.Context, requestData []byte, cfg models.ProxyCo
 		UsageData:                norm.Raw,
 		SessionID:                strPtrOrNil(cfg.SessionID),
 		UserID:                   intPtrOrNil(cfg.UserID),
+		APIKeyID:                 intPtrOrNil(cfg.ClientAPIKeyID),
 		LastMessagePreview:       extractLastMessagePreview(requestData),
 	})
 
@@ -165,6 +168,7 @@ type anthropicStreamer struct {
 	responseHeaders map[string]string
 	sessionID       string
 	userID          int
+	clientAPIKeyID  int
 
 	pending  []byte
 	finished bool
@@ -274,6 +278,7 @@ func (s *anthropicStreamer) logInput() db.InsertLogInput {
 		UsageData:                norm.Raw,
 		SessionID:                strPtrOrNil(s.sessionID),
 		UserID:                   intPtrOrNil(s.userID),
+		APIKeyID:                 intPtrOrNil(s.clientAPIKeyID),
 		LastMessagePreview:       extractLastMessagePreview(s.requestData),
 	}
 }

@@ -14,6 +14,7 @@ import (
 )
 
 const (
+	CtxAPIKeyID = "current_api_key_id"
 	CtxUserID   = "current_user_id"
 	CtxUsername = "current_username"
 	CtxUserRole = "current_user_role"
@@ -161,6 +162,7 @@ func applyAPIKey(c *gin.Context) {
 	// Fire-and-forget update of last_used_at
 	go func(id int) { _ = db.UpdateAPIKeyLastUsed(c.Copy().Request.Context(), id) }(rec.ID)
 
+	c.Set(CtxAPIKeyID, rec.ID)
 	c.Set(CtxUserID, rec.UserID)
 	c.Set(CtxUsername, user.Username)
 	c.Set(CtxUserRole, user.Role)

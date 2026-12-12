@@ -1,10 +1,12 @@
 import { useEffect, useState } from 'react'
-import { Card, Col, DatePicker, Row, Statistic, Table, Typography, message, theme } from 'antd'
+import { Alert, Button, Card, Col, DatePicker, Row, Statistic, Table, Typography, theme } from 'antd'
 import type { TableColumnsType } from 'antd'
+import { ReloadOutlined } from '@ant-design/icons'
 import { Column, Pie } from '@ant-design/plots'
 import dayjs from 'dayjs'
 import type { Dayjs } from 'dayjs'
 import { apiFetch } from './api'
+import KeyUsageTable, { type KeyStat } from './KeyUsageTable'
 
 const { RangePicker } = DatePicker
 const { Title } = Typography
@@ -33,69 +35,68 @@ type HourlyStat = {
   total_tokens: number
 }
 
+type Stats = {
+  daily: DailyStat[]
+  hourly: HourlyStat[]
+  models: ModelStat[]
+  api_keys?: KeyStat[]
+}
+
 const TokenStats = () => {
-  const [dailyData, setDailyData] = useState<DailyStat[]>([])
-  const [modelData, setModelData] = useState<ModelStat[]>([])
-  const [hourlyData, setHourlyData] = useState<HourlyStat[]>([])
-  const [loading, setLoading] = useState(false)
+  const [stats, setStats] = useState<Stats>()
+  const [keyId, setKeyId] = useState<number>()
+  const [loading, setLoading] = useState(true)
+  const [failed, setFailed] = useState(false)
+  const [refresh, setRefresh] = useState(0)
   const { token } = theme.useToken()
 
-  // Default range: today
-  const [dateRange, setDateRange] = useState<[Dayjs | null, Dayjs | null]>([
-    dayjs(),
-    dayjs()
-  ])
+  const [dateRange, setDateRange] = useState<[Dayjs, Dayjs]>([dayjs(), dayjs()])
+  const start = dateRange[0].format('YYYY-MM-DD')
+  const end = dateRange[1].format('YYYY-MM-DD')
+  const isSingleDay = start === end
 
   const presets: { label: string; value: [Dayjs, Dayjs] }[] = [
-    { label: '当天', value: [dayjs(), dayjs()] },
-    { label: '1天', value: [dayjs().subtract(1, 'day'), dayjs()] },
-    { label: '7天', value: [dayjs().subtract(7, 'day'), dayjs()] },
-    { label: '30天', value: [dayjs().subtract(30, 'day'), dayjs()] },
-    { label: '90天', value: [dayjs().subtract(90, 'day'), dayjs()] },
-    { label: '6个月', value: [dayjs().subtract(6, 'month'), dayjs()] },
+    { label: '今天', value: [dayjs(), dayjs()] },
+    { label: '昨天', value: [dayjs().subtract(1, 'day'), dayjs().subtract(1, 'day')] },
+    { label: '近 7 天', value: [dayjs().subtract(6, 'day'), dayjs()] },
+    { label: '近 30 天', value: [dayjs().subtract(29, 'day'), dayjs()] },
+    { label: '近 90 天', value: [dayjs().subtract(89, 'day'), dayjs()] },
+    { label: '近 6 个月', value: [dayjs().subtract(6, 'month').add(1, 'day'), dayjs()] },
   ]
 
-  const isSingleDay = dateRange[0] !== null
-    && dateRange[1] !== null
-    && dateRange[0].format('YYYY-MM-DD') === dateRange[1].format('YYYY-MM-DD')
-
-  const fetchStats = async (start?: string, end?: string) => {
-    setLoading(true)
-    try {
-      const query = new URLSearchParams()
-      if (start) query.append('start_date', start)
-      if (end) query.append('end_date', end)
-      
-      const response = await apiFetch(`/api/stats/daily_tokens?${query.toString()}`)
-      const result = await response.json()
-      
-      if (result.success) {
-        setDailyData(result.data.daily || [])
-        setHourlyData(result.data.hourly || [])
-        setModelData(result.data.models || [])
-      } else {
-        message.error('获取统计数据失败')
-      }
-    } catch (error) {
-      console.error('获取统计数据失败:', error)
-      message.error('获取统计数据失败')
-    } finally {
-      setLoading(false)
-    }
-  }
-
   useEffect(() => {
-    // queueMicrotask 延迟到 effect 同步阶段之后执行，避免在 effect 体内同步 setState
-    queueMicrotask(() => {
-      const startStr = dateRange[0] ? dateRange[0].format('YYYY-MM-DD') : undefined
-      const endStr = dateRange[1] ? dateRange[1].format('YYYY-MM-DD') : undefined
-      void fetchStats(startStr, endStr)
-    })
-  }, [dateRange])
+    const controller = new AbortController()
+    const { signal } = controller
+    const query = new URLSearchParams({ start_date: start, end_date: end })
+    if (keyId !== undefined) query.set('api_key_id', String(keyId))
 
-  const handleDateRangeChange = (dates: [Dayjs | null, Dayjs | null] | null) => {
-    setDateRange(dates ?? [null, null])
-  }
+    queueMicrotask(async () => {
+      if (signal.aborted) return
+      setLoading(true)
+      setFailed(false)
+      try {
+        const response = await apiFetch('/api/stats/daily_tokens?' + query, { signal })
+        const result = await response.json()
+        if (!result.success || (keyId !== undefined && !result.data.api_keys)) {
+          throw new Error('获取统计数据失败')
+        }
+        if (!signal.aborted) setStats(result.data)
+      } catch {
+        if (!signal.aborted) {
+          setStats(undefined)
+          setFailed(true)
+        }
+      } finally {
+        if (!signal.aborted) setLoading(false)
+      }
+    })
+    return () => controller.abort()
+  }, [start, end, keyId, refresh])
+
+  const dailyData = stats?.daily ?? []
+  const hourlyData = stats?.hourly ?? []
+  const modelData = stats?.models ?? []
+  const selected = stats?.api_keys?.find(row => row.api_key_id === keyId)
 
   // Calculate totals for cards
   const sourceData = isSingleDay ? hourlyData : dailyData
@@ -275,94 +276,112 @@ const TokenStats = () => {
     <div>
       <div style={{ marginBottom: 24, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
         <Title level={3} style={{ margin: 0 }}>Token 消耗统计</Title>
-        <RangePicker
-          value={dateRange}
-          onChange={handleDateRangeChange}
-          presets={presets}
-          allowClear={false}
-        />
+        <div style={{ display: 'flex', gap: 8 }}>
+          <RangePicker
+            value={dateRange}
+            onChange={dates => { if (dates?.[0] && dates[1]) setDateRange([dates[0], dates[1]]) }}
+            presets={presets}
+            allowClear={false}
+          />
+          <Button icon={<ReloadOutlined />} loading={loading} onClick={() => setRefresh(n => n + 1)}>刷新</Button>
+        </div>
       </div>
 
-      <Row gutter={[16, 16]} style={{ marginBottom: 24 }}>
-        <Col span={6}>
-          <Card>
-            <Statistic title="总请求次数" value={totalRequests} loading={loading} />
-          </Card>
-        </Col>
-        <Col span={6}>
-          <Card>
-            <Statistic title="总计 Tokens" value={totalTokens} loading={loading} />
-          </Card>
-        </Col>
-        <Col span={6}>
-          <Card>
-            <Statistic title="输入 Token" value={totalPromptTokens} loading={loading} />
-          </Card>
-        </Col>
-        <Col span={6}>
-          <Card>
-            <Statistic title="输出 Token" value={totalCompletionTokens} loading={loading} />
-          </Card>
-        </Col>
-      </Row>
+      {keyId !== undefined && (
+        <Alert type="info" style={{ marginBottom: 16 }}
+          title={`当前仅统计 API Key #${keyId} ${selected?.key_name ?? ''} ${selected?.key_prefix ?? ''}`}
+          action={<Button size="small" onClick={() => setKeyId(undefined)}>查看全部 Key</Button>}
+        />
+      )}
+      {failed && <Alert type="error" showIcon title="获取统计数据失败，请刷新重试" />}
+      <div hidden={failed}>
+        <Row gutter={[16, 16]} style={{ marginBottom: 24 }}>
+          <Col span={6}>
+            <Card>
+              <Statistic title="总请求次数" value={totalRequests} loading={loading} />
+            </Card>
+          </Col>
+          <Col span={6}>
+            <Card>
+              <Statistic title="总计 Tokens" value={totalTokens} loading={loading} />
+            </Card>
+          </Col>
+          <Col span={6}>
+            <Card>
+              <Statistic title="输入 Token" value={totalPromptTokens} loading={loading} />
+            </Card>
+          </Col>
+          <Col span={6}>
+            <Card>
+              <Statistic title="输出 Token" value={totalCompletionTokens} loading={loading} />
+            </Card>
+          </Col>
+        </Row>
 
-      <Row gutter={[16, 16]} style={{ marginBottom: 24 }}>
-        <Col span={12}>
-          <Card
-            title={isSingleDay ? '每小时 Token 消耗趋势' : '每日 Token 消耗趋势'}
-            loading={loading}
-            style={{ height: '100%' }}
-          >
-            {isSingleDay ? (
-              hourlyData.some(h => h.request_count > 0) ? (
-                <Column {...hourlyConfig} />
-              ) : (
-                <div style={{ height: 400, display: 'flex', justifyContent: 'center', alignItems: 'center', color: token.colorTextQuaternary }}>
-                  暂无数据
-                </div>
-              )
-            ) : (
-              dailyData.length > 0 ? (
-                <Column {...config} />
-              ) : (
-                <div style={{ height: 400, display: 'flex', justifyContent: 'center', alignItems: 'center', color: token.colorTextQuaternary }}>
-                  暂无数据
-                </div>
-              )
-            )}
-          </Card>
-        </Col>
-        <Col span={12}>
-          <Card title="模型消耗占比" loading={loading} style={{ height: '100%', overflow: 'hidden' }}>
-            {modelData.length > 0 ? (
-              <Pie {...pieConfig} />
-            ) : (
-              <div style={{ height: 400, display: 'flex', justifyContent: 'center', alignItems: 'center', color: token.colorTextQuaternary }}>
-                暂无数据
-              </div>
-            )}
-          </Card>
-        </Col>
-      </Row>
-
-      <Card title={isSingleDay ? '每小时详细数据' : '每日详细数据'} loading={loading}>
-        {isSingleDay ? (
-          <Table
-            columns={hourlyColumns}
-            dataSource={hourlyTableData}
-            rowKey="hour"
-            pagination={false}
-            locale={{ emptyText: '暂无数据' }}
-          />
-        ) : (
-          <Table
-            columns={columns}
-            dataSource={dailyData}
-            rowKey="date"
-            pagination={{ pageSize: 10 }}
-          />
+        {keyId === undefined && !loading && stats && (
+          stats.api_keys
+            ? <KeyUsageTable rows={stats.api_keys} totalTokens={totalTokens} onSelect={setKeyId} />
+            : <Alert type="info" showIcon title="当前后端尚未支持按 API Key 统计，升级后可查看新请求的用量。" style={{ marginBottom: 24 }} />
         )}
-      </Card>
+
+        <Row gutter={[16, 16]} style={{ marginBottom: 24 }}>
+          <Col span={12}>
+            <Card
+              title={isSingleDay ? '每小时 Token 消耗趋势' : '每日 Token 消耗趋势'}
+              loading={loading}
+              style={{ height: '100%' }}
+            >
+              {isSingleDay ? (
+                hourlyData.some(h => h.request_count > 0) ? (
+                  <Column {...hourlyConfig} />
+                ) : (
+                  <div style={{ height: 400, display: 'flex', justifyContent: 'center', alignItems: 'center', color: token.colorTextQuaternary }}>
+                    暂无数据
+                  </div>
+                )
+              ) : (
+                dailyData.length > 0 ? (
+                  <Column {...config} />
+                ) : (
+                  <div style={{ height: 400, display: 'flex', justifyContent: 'center', alignItems: 'center', color: token.colorTextQuaternary }}>
+                    暂无数据
+                  </div>
+                )
+              )}
+            </Card>
+          </Col>
+          <Col span={12}>
+            <Card title="模型消耗占比" loading={loading} style={{ height: '100%', overflow: 'hidden' }}>
+              {modelData.some(m => m.total_tokens > 0) ? (
+                <Pie {...pieConfig} />
+              ) : (
+                <div style={{ height: 400, display: 'flex', justifyContent: 'center', alignItems: 'center', color: token.colorTextQuaternary }}>
+                  暂无数据
+                </div>
+              )}
+            </Card>
+          </Col>
+        </Row>
+
+        <Card title={isSingleDay ? '每小时详细数据' : '每日详细数据'} loading={loading}>
+          {isSingleDay ? (
+            <Table
+              columns={hourlyColumns}
+              dataSource={hourlyTableData}
+              rowKey="hour"
+              pagination={false}
+              locale={{ emptyText: '暂无数据' }}
+            />
+          ) : (
+            <Table
+              columns={columns}
+              dataSource={dailyData}
+              rowKey="date"
+              pagination={{ pageSize: 10 }}
+            />
+          )}
+        </Card>
+      </div>
     </div>
   )
 }

@@ -40,7 +40,7 @@ func HandleOpenAI(ctx context.Context, requestData []byte, cfg models.ProxyConfi
 	timeout := timeoutFromConfig(cfg.Timeout)
 
 	httpClient := &http.Client{
-		Timeout: timeout,
+		Timeout:   timeout,
 		Transport: streamingTransport,
 	}
 
@@ -75,21 +75,22 @@ func HandleOpenAI(ctx context.Context, requestData []byte, cfg models.ProxyConfi
 		body, _ := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
 		_ = db.InsertLog(ctx, db.InsertLogInput{
-			Model:          strPtr(modelFromRequest(probe, cfg.Model)),
-			ProviderID:     cfg.ProviderID,
-			ProviderName:   strPtrOrNil(cfg.ProviderName),
-			IsStream:       isStream,
-			StatusCode:     resp.StatusCode,
-			ProcessingTimeMs: int(time.Since(start).Milliseconds()),
-			TargetURL:      strPtr(cfg.TargetURL),
-			RequestData:    requestData,
-			ResponseData:   body,
-			RequestHeaders: hdrpkg.ToJSON(cfg.RequestHeaders),
-			ResponseHeaders: hdrpkg.ToJSON(hdrpkg.FromHTTPHeader(resp.Header)),
-			ErrorMessage:   strPtr(fmt.Sprintf("Target API returned error: %d", resp.StatusCode)),
-			Protocol:       strPtr(cfg.Protocol),
-			SessionID:      strPtrOrNil(cfg.SessionID),
-			UserID:         intPtrOrNil(cfg.UserID),
+			Model:              strPtr(modelFromRequest(probe, cfg.Model)),
+			ProviderID:         cfg.ProviderID,
+			ProviderName:       strPtrOrNil(cfg.ProviderName),
+			IsStream:           isStream,
+			StatusCode:         resp.StatusCode,
+			ProcessingTimeMs:   int(time.Since(start).Milliseconds()),
+			TargetURL:          strPtr(cfg.TargetURL),
+			RequestData:        requestData,
+			ResponseData:       body,
+			RequestHeaders:     hdrpkg.ToJSON(cfg.RequestHeaders),
+			ResponseHeaders:    hdrpkg.ToJSON(hdrpkg.FromHTTPHeader(resp.Header)),
+			ErrorMessage:       strPtr(fmt.Sprintf("Target API returned error: %d", resp.StatusCode)),
+			Protocol:           strPtr(cfg.Protocol),
+			SessionID:          strPtrOrNil(cfg.SessionID),
+			UserID:             intPtrOrNil(cfg.UserID),
+			APIKeyID:           intPtrOrNil(cfg.ClientAPIKeyID),
 			LastMessagePreview: extractLastMessagePreview(requestData),
 		})
 		// Pass through the upstream error
@@ -113,6 +114,7 @@ func HandleOpenAI(ctx context.Context, requestData []byte, cfg models.ProxyConfi
 			responseHeaders: hdrpkg.FromHTTPHeader(resp.Header),
 			sessionID:       cfg.SessionID,
 			userID:          cfg.UserID,
+			clientAPIKeyID:  cfg.ClientAPIKeyID,
 		}
 		return resp.StatusCode, resp.Header, streamer, true, nil
 	}
@@ -156,8 +158,9 @@ func HandleOpenAI(ctx context.Context, requestData []byte, cfg models.ProxyConfi
 		Protocol:                 strPtr(cfg.Protocol),
 		UsageData:                norm.Raw,
 		SessionID:                strPtrOrNil(cfg.SessionID),
-		UserID:         intPtrOrNil(cfg.UserID),
-		LastMessagePreview: extractLastMessagePreview(requestData),
+		UserID:                   intPtrOrNil(cfg.UserID),
+		APIKeyID:                 intPtrOrNil(cfg.ClientAPIKeyID),
+		LastMessagePreview:       extractLastMessagePreview(requestData),
 	})
 
 	return resp.StatusCode, nil, io.NopCloser(strings.NewReader(string(body))), false, nil
@@ -180,6 +183,7 @@ type openaiStreamer struct {
 	responseHeaders map[string]string
 	sessionID       string
 	userID          int
+	clientAPIKeyID  int
 
 	pending  []byte
 	finished bool
@@ -249,8 +253,9 @@ func (s *openaiStreamer) finalize() {
 		Protocol:                 strPtr(s.protocol),
 		UsageData:                norm.Raw,
 		SessionID:                strPtrOrNil(s.sessionID),
-		UserID:         intPtrOrNil(s.userID),
-		LastMessagePreview: extractLastMessagePreview(s.requestData),
+		UserID:                   intPtrOrNil(s.userID),
+		APIKeyID:                 intPtrOrNil(s.clientAPIKeyID),
+		LastMessagePreview:       extractLastMessagePreview(s.requestData),
 	})
 }
 
@@ -432,19 +437,20 @@ func isTimeoutErr(err error) bool {
 
 func logProxyError(ctx context.Context, requestData []byte, cfg models.ProxyConfig, start time.Time, status int, msg string) {
 	_ = db.InsertLog(ctx, db.InsertLogInput{
-		Model:            strPtr(cfg.Model),
-		ProviderID:       cfg.ProviderID,
-		ProviderName:     strPtrOrNil(cfg.ProviderName),
-		IsStream:         false,
-		StatusCode:       status,
-		ProcessingTimeMs: int(time.Since(start).Milliseconds()),
-		TargetURL:        strPtr(cfg.TargetURL),
-		RequestData:      requestData,
-		RequestHeaders:   hdrpkg.ToJSON(cfg.RequestHeaders),
-		ErrorMessage:     strPtr(msg),
-		Protocol:         strPtr(cfg.Protocol),
-		SessionID:        strPtrOrNil(cfg.SessionID),
-		UserID:         intPtrOrNil(cfg.UserID),
+		Model:              strPtr(cfg.Model),
+		ProviderID:         cfg.ProviderID,
+		ProviderName:       strPtrOrNil(cfg.ProviderName),
+		IsStream:           false,
+		StatusCode:         status,
+		ProcessingTimeMs:   int(time.Since(start).Milliseconds()),
+		TargetURL:          strPtr(cfg.TargetURL),
+		RequestData:        requestData,
+		RequestHeaders:     hdrpkg.ToJSON(cfg.RequestHeaders),
+		ErrorMessage:       strPtr(msg),
+		Protocol:           strPtr(cfg.Protocol),
+		SessionID:          strPtrOrNil(cfg.SessionID),
+		UserID:             intPtrOrNil(cfg.UserID),
+		APIKeyID:           intPtrOrNil(cfg.ClientAPIKeyID),
 		LastMessagePreview: extractLastMessagePreview(requestData),
 	})
 }

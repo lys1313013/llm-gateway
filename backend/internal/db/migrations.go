@@ -37,6 +37,12 @@ var migrations = []migration{
 		{sql: `SET LOCAL lock_timeout = '5s'`},
 		{sql: `ALTER TABLE provider ADD COLUMN openai_admin_api_key TEXT`},
 	}},
+	// Retain attribution after key deletion. A foreign key with ON DELETE
+	// SET NULL would merge these requests into unattributed legacy traffic.
+	{version: 4, name: "log_client_api_key_id", stmts: []statement{
+		{sql: `SET LOCAL lock_timeout = '5s'`},
+		{sql: `ALTER TABLE api_logs ADD COLUMN api_key_id INTEGER`},
+	}},
 }
 
 // baselineStmts 是 version 1 的全部语句，顺序是硬约束，不得重排：

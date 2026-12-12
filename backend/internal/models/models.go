@@ -161,6 +161,8 @@ type ProxyConfig struct {
 	// UserID is the authenticated user making the request. Set by the chat
 	// handler from the JWT/API-key context. Written to api_logs.user_id.
 	UserID int
+	// ClientAPIKeyID identifies the authenticated gateway key, distinct from the upstream APIKey.
+	ClientAPIKeyID int
 	// IfEmpty is used by some callers as a fallback for AnthropicVersion.
 	// Kept for parity with the Python ProxyConfig; the handler fills it in.
 	IfEmpty string `json:"-"`

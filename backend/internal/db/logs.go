@@ -38,6 +38,7 @@ type InsertLogInput struct {
 	UsageData                []byte // JSON
 	SessionID                *string
 	UserID                   *int
+	APIKeyID                 *int
 	LastMessagePreview       *string
 }
 
@@ -52,10 +53,10 @@ func InsertLog(ctx context.Context, in InsertLogInput) error {
 			request_headers, response_headers,
 			error_message, protocol, usage_data,
 			session_id,
-			user_id,
+			user_id, api_key_id,
 			last_message_preview
 		) VALUES (
-			$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22
+			$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23
 		)`,
 		in.Model, in.ProviderID, in.ProviderName,
 		in.IsStream, in.StatusCode, in.ProcessingTimeMs,
@@ -64,7 +65,7 @@ func InsertLog(ctx context.Context, in InsertLogInput) error {
 		in.TargetURL, jsonRawOrNil(in.RequestData), jsonRawOrNil(in.ResponseData),
 		jsonRawOrNil(in.RequestHeaders), jsonRawOrNil(in.ResponseHeaders),
 		in.ErrorMessage, in.Protocol, jsonRawOrNil(in.UsageData),
-		in.SessionID, in.UserID,
+		in.SessionID, in.UserID, in.APIKeyID,
 		in.LastMessagePreview,
 	)
 	return err
@@ -270,138 +271,6 @@ func GetTodayStats(ctx context.Context, scope LogScope) (*TodayStats, error) {
 		return nil, err
 	}
 	return &s, nil
-}
-
-type DailyTokenStats struct {
-	Date             string `json:"date"`
-	RequestCount     int    `json:"request_count"`
-	PromptTokens     int    `json:"prompt_tokens"`
-	CompletionTokens int    `json:"completion_tokens"`
-	TotalTokens      int    `json:"total_tokens"`
-}
-
-func GetDailyTokenStats(ctx context.Context, startDate, endDate string, scope LogScope) ([]DailyTokenStats, error) {
-	// Build query with numbered params
-	q := `
-		SELECT
-			TO_CHAR(DATE(created_at), 'YYYY-MM-DD') AS d,
-			COUNT(id) AS request_count,
-			COALESCE(SUM(prompt_tokens), 0),
-			COALESCE(SUM(completion_tokens), 0),
-			COALESCE(SUM(total_tokens), 0)
-		FROM api_logs
-		WHERE ($1::date IS NULL OR DATE(created_at) >= $1::date)
-		  AND ($2::date IS NULL OR DATE(created_at) <= $2::date)`
-	q, args := scope.appendSQL(q, []any{nullDate(startDate), nullDate(endDate)})
-	q += " GROUP BY DATE(created_at) ORDER BY DATE(created_at) ASC"
-	rows, err := mustHavePool().Query(ctx, q, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []DailyTokenStats
-	for rows.Next() {
-		var s DailyTokenStats
-		if err := rows.Scan(&s.Date, &s.RequestCount, &s.PromptTokens, &s.CompletionTokens, &s.TotalTokens); err != nil {
-			return nil, err
-		}
-		out = append(out, s)
-	}
-	return out, rows.Err()
-}
-
-type HourlyTokenStats struct {
-	Hour             int `json:"hour"`
-	RequestCount     int `json:"request_count"`
-	PromptTokens     int `json:"prompt_tokens"`
-	CompletionTokens int `json:"completion_tokens"`
-	TotalTokens      int `json:"total_tokens"`
-}
-
-func GetHourlyTokenStats(ctx context.Context, date string, scope LogScope) ([]HourlyTokenStats, error) {
-	// Python uses DB_TIMEZONE (default Asia/Shanghai) for both the date
-	// filter and the hour extraction, and pads the 24-hour series with
-	// zero rows via generate_series. We mirror that here.
-	tz := config.Get().DBTimezone
-	userFilter, args := scope.appendSQL("", []any{nullDate(date)})
-	q := fmt.Sprintf(`
-		SELECT
-			g.hour AS hour,
-			COALESCE(s.request_count, 0)     AS request_count,
-			COALESCE(s.prompt_tokens, 0)     AS prompt_tokens,
-			COALESCE(s.completion_tokens, 0) AS completion_tokens,
-			COALESCE(s.total_tokens, 0)      AS total_tokens
-		FROM generate_series(0, 23) AS g(hour)
-		LEFT JOIN (
-			SELECT
-				EXTRACT(HOUR FROM created_at AT TIME ZONE '%s')::int AS hour,
-				COUNT(id)              AS request_count,
-				SUM(prompt_tokens)     AS prompt_tokens,
-				SUM(completion_tokens) AS completion_tokens,
-				SUM(total_tokens)      AS total_tokens
-			FROM api_logs
-			WHERE DATE(created_at AT TIME ZONE '%s') = $1::date%s
-			GROUP BY EXTRACT(HOUR FROM created_at AT TIME ZONE '%s')
-		) s ON s.hour = g.hour
-		ORDER BY g.hour ASC`, tz, tz, userFilter, tz)
-	rows, err := mustHavePool().Query(ctx, q, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []HourlyTokenStats
-	for rows.Next() {
-		var s HourlyTokenStats
-		if err := rows.Scan(&s.Hour, &s.RequestCount, &s.PromptTokens, &s.CompletionTokens, &s.TotalTokens); err != nil {
-			return nil, err
-		}
-		out = append(out, s)
-	}
-	return out, rows.Err()
-}
-
-type ModelTokenStats struct {
-	Model            string `json:"model"`
-	RequestCount     int    `json:"request_count"`
-	PromptTokens     int    `json:"prompt_tokens"`
-	CompletionTokens int    `json:"completion_tokens"`
-	TotalTokens      int    `json:"total_tokens"`
-}
-
-func GetModelTokenStats(ctx context.Context, startDate, endDate string, scope LogScope) ([]ModelTokenStats, error) {
-	q := `
-		SELECT
-			COALESCE(model, 'unknown') AS m,
-			COUNT(id) AS request_count,
-			COALESCE(SUM(prompt_tokens), 0),
-			COALESCE(SUM(completion_tokens), 0),
-			COALESCE(SUM(total_tokens), 0)
-		FROM api_logs
-		WHERE ($1::date IS NULL OR DATE(created_at) >= $1::date)
-		  AND ($2::date IS NULL OR DATE(created_at) <= $2::date)`
-	q, args := scope.appendSQL(q, []any{nullDate(startDate), nullDate(endDate)})
-	q += " GROUP BY model ORDER BY SUM(total_tokens) DESC"
-	rows, err := mustHavePool().Query(ctx, q, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []ModelTokenStats
-	for rows.Next() {
-		var s ModelTokenStats
-		if err := rows.Scan(&s.Model, &s.RequestCount, &s.PromptTokens, &s.CompletionTokens, &s.TotalTokens); err != nil {
-			return nil, err
-		}
-		out = append(out, s)
-	}
-	return out, rows.Err()
-}
-
-func nullDate(s string) any {
-	if s == "" {
-		return nil
-	}
-	return s
 }
 
 // GetDistinctStatusCodes returns the distinct, non-NULL status codes that

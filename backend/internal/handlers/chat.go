@@ -49,9 +49,9 @@ func ListModels(c *gin.Context) {
 	data := make([]gin.H, 0, len(modelRecords))
 	for _, m := range modelRecords {
 		data = append(data, gin.H{
-			"id":      m.ModelID,
-			"object":  "model",
-			"created": m.CreateTime.Unix(),
+			"id":       m.ModelID,
+			"object":   "model",
+			"created":  m.CreateTime.Unix(),
 			"owned_by": m.OwnedBy,
 		})
 	}
@@ -127,7 +127,7 @@ func ChatCompletions(c *gin.Context) {
 	model, _ := data["model"].(string)
 
 	if slog.Default().Enabled(c.Request.Context(), slog.LevelInfo) {
-		headers := collectHeaders(c.Request.Header)
+		headers := hdrpkg.FromMap(collectHeaders(c.Request.Header))
 		slog.Info("chat: received", "headers", headers, "body", string(body))
 	}
 
@@ -159,6 +159,7 @@ func ChatCompletions(c *gin.Context) {
 		RequestHeaders: hdrpkg.FromMap(collectHeaders(c.Request.Header)),
 		SessionID:      resolveSessionID(c),
 		UserID:         c.GetInt(middleware.CtxUserID),
+		ClientAPIKeyID: c.GetInt(middleware.CtxAPIKeyID),
 	}
 
 	status, headers, bodyRC, isStream, err := proxy.HandleOpenAI(c.Request.Context(), body, cfg)
@@ -350,6 +351,7 @@ func AnthropicMessages(c *gin.Context) {
 		RequestHeaders:   hdrpkg.FromMap(collectHeaders(c.Request.Header)),
 		SessionID:        resolveSessionID(c),
 		UserID:           c.GetInt(middleware.CtxUserID),
+		ClientAPIKeyID:   c.GetInt(middleware.CtxAPIKeyID),
 	}
 
 	status, headers, bodyRC, isStream, err := proxy.HandleAnthropic(c.Request.Context(), body, cfg)
@@ -428,7 +430,7 @@ func Responses(c *gin.Context) {
 	model, _ := data["model"].(string)
 
 	if slog.Default().Enabled(c.Request.Context(), slog.LevelInfo) {
-		headers := collectHeaders(c.Request.Header)
+		headers := hdrpkg.FromMap(collectHeaders(c.Request.Header))
 		slog.Info("responses: received", "headers", headers, "body", string(body))
 	}
 
@@ -460,6 +462,7 @@ func Responses(c *gin.Context) {
 		RequestHeaders: hdrpkg.FromMap(collectHeaders(c.Request.Header)),
 		SessionID:      resolveSessionID(c),
 		UserID:         c.GetInt(middleware.CtxUserID),
+		ClientAPIKeyID: c.GetInt(middleware.CtxAPIKeyID),
 	}
 
 	status, headers, bodyRC, isStream, err := proxy.HandleResponses(c.Request.Context(), body, cfg)

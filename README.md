@@ -173,7 +173,11 @@ pnpm dev
 | 请求日志 | `/api/logs` | GET（`limit` / `offset` / `model` / `protocol` / `status_code` / `request_search` / `response_search` / `start_time` / `end_time`） |
 | 今日统计 | `/api/logs/today_stats` | GET |
 | 删除请求日志 | `/api/logs[/<id>]` | DELETE（批量请求体：`{"ids":[1,2]}`，1–500 个正整数 ID） |
-| Token 统计 | `/api/stats/daily_tokens` | GET（`start_date` / `end_date`） |
+| Token 统计 | `/api/stats/daily_tokens` | GET（`start_date` / `end_date` / 可选的 `api_key_id`） |
+
+Token 统计按 `DB_TIMEZONE` 包含起止日期，单日按小时、多日按天展示。`data.api_keys` 按调用网关的 Key ID 汇总请求次数、输入、输出和总 Token，返回所属用户、当前名称和脱敏前缀。传入正整数 `api_key_id` 可同时筛选时间趋势、模型分布和 Key 用量。普通用户仅看自己，管理员仅看本团队，root 可看全部。
+
+升级前执行 `gateway migrate` 应用 v4，更新后的网关将认证得到的 Key ID 写入 `api_logs.api_key_id`。已删除的 Key 按原 ID 保留统计。旧版网关写入的日志没有 Key ID，按用户单列为「未记录 Key」，计入总量。统计仅覆盖已落库且未删除的请求日志。
 
 请求日志的 `request_search` 和 `response_search` 分别在请求、返回 JSON 内容中做不区分大小写的字面包含匹配（`%`、`_` 不作为通配符），同时传入时按 AND 组合。时间条件筛选 `created_at`，使用带时区的 RFC3339 时间，起始边界包含、结束边界不包含，也支持只传一端；页面按本地时区选择，将结束时间转换为下一秒的开头，包含用户所选的完整结束秒。列表和总数共用筛选条件，翻页、刷新保留已应用的条件。
 

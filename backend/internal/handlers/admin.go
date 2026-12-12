@@ -904,50 +904,28 @@ func DailyTokenStats(c *gin.Context) {
 		endDate = time.Now().Format("2006-01-02")
 	}
 
-	single := startDate == endDate
-
-	if single {
-		hourly, err := db.GetHourlyTokenStats(c.Request.Context(), startDate, logScope(c))
-		if err != nil {
-			serverError(c, err)
-			return
-		}
-		models, err := db.GetModelTokenStats(c.Request.Context(), startDate, endDate, logScope(c))
-		if err != nil {
-			serverError(c, err)
-			return
-		}
-		c.JSON(http.StatusOK, gin.H{
-			"success": true,
-			"data": gin.H{
-				"hourly":        hourly,
-				"daily":         []any{},
-				"models":        models,
-				"is_single_day": true,
-			},
-		})
+	start, startErr := time.Parse(time.DateOnly, startDate)
+	end, endErr := time.Parse(time.DateOnly, endDate)
+	if startErr != nil || endErr != nil || end.Before(start) {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "日期范围无效"})
 		return
 	}
-
-	daily, err := db.GetDailyTokenStats(c.Request.Context(), startDate, endDate, logScope(c))
+	var keyID *int
+	if raw, present := c.GetQuery("api_key_id"); present {
+		id, err := strconv.ParseInt(raw, 10, 32)
+		if err != nil || id <= 0 {
+			c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "API Key ID 无效"})
+			return
+		}
+		n := int(id)
+		keyID = &n
+	}
+	stats, err := db.GetTokenStats(c.Request.Context(), startDate, endDate, keyID, logScope(c))
 	if err != nil {
 		serverError(c, err)
 		return
 	}
-	models, err := db.GetModelTokenStats(c.Request.Context(), startDate, endDate, logScope(c))
-	if err != nil {
-		serverError(c, err)
-		return
-	}
-	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"data": gin.H{
-			"hourly":        []any{},
-			"daily":         daily,
-			"models":        models,
-			"is_single_day": false,
-		},
-	})
+	ok(c, stats)
 }
 
 // ---------------------------------------------------------------------------
