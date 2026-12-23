@@ -49,6 +49,10 @@ docker compose -f docker/docker-compose.db.yml up -d
 
 # 2. Create / upgrade the schema (required; the server does not migrate on boot)
 cd backend
+cp -n .env.example .env
+# Set JWT_SECRET_KEY and BOOTSTRAP_ROOT_PASSWORD in .env.
+# Verify the local database target (port 35432 in the sample).
+go run ./cmd/gateway migrate -status
 go run ./cmd/gateway migrate
 
 # 3. Start the Go server
@@ -86,8 +90,17 @@ relevant keys are:
 | `DB_PASSWORD`     | `password`           |
 | `DB_TIMEZONE`     | `Asia/Shanghai`      |
 | `DB_CONNECT_TIMEOUT` | `60`              |
-| `JWT_SECRET_KEY`  | `dev-secret-key-change-in-production` |
+| `JWT_SECRET_KEY`  | Required, random, at least 32 bytes |
+| `BOOTSTRAP_ROOT_PASSWORD` | Required only when the users table is empty |
 | `LOG_LEVEL`       | `info`               |
 
-The server creates the default root user (`root` / `llm_gateway`) on
-first boot if the `users` table is empty.
+Generate a separate JWT secret with `openssl rand -hex 32`. Set a unique
+initial password for `root` with at least 12 bytes and no surrounding
+whitespace. Remove the bootstrap setting after initialization. Existing
+passwords remain unchanged. Change any legacy default password manually.
+
+Before applying v5, stop older writers and back up the target database.
+The migration permanently clears stored user API key plaintext. Keys
+continue to authenticate by hash. New keys are displayed once at creation.
+
+Use `gateway -healthcheck` to check HTTP and database readiness.

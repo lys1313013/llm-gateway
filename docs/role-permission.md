@@ -12,8 +12,8 @@
 
 ### 角色约束
 
-- 用户只能管理比自己角色值低的用户（不能越级操作）
-- 不能将自己的角色提升到 ≥ 当前角色的级别
+- 管理员只能删除本团队普通用户或解除其团队归属。跨团队调动、分配未入组用户和修改角色均需 Root 权限
+- Root 只能在管理员与普通用户之间调整角色，不能修改自己或其他 Root 的角色
 - Root 用户不能被删除或禁用
 - 用户不能删除自己
 
@@ -40,13 +40,17 @@
 | `PUT /api/auth/api_keys/:id/toggle` | ✅ | ✅ | ✅ |
 | `DELETE /api/auth/api_keys/:id` | ✅ | ✅ | ✅ |
 
+个人 API Key 仅在创建时返回完整值。列表只展示前缀和元数据，最后使用时间按分钟更新。
+
 ### Provider（渠道）管理
+
+渠道是全局资源。凭据仅供写入，接口仅返回配置状态。仅 Root 可设置或清除 OpenAI 账务密钥。
 
 | 接口 | 普通用户 | 管理员 | Root |
 |------|:--:|:--:|:--:|
-| `GET /api/provider` | ✅ | ✅ | ✅ |
-| `GET /api/provider/presets` | ✅ | ✅ | ✅ |
-| `GET /api/provider/:id` | ✅ | ✅ | ✅ |
+| `GET /api/provider` | ❌ | ✅ | ✅ |
+| `GET /api/provider/presets` | ❌ | ✅ | ✅ |
+| `GET /api/provider/:id` | ❌ | ✅ | ✅ |
 | `POST /api/provider` | ❌ | ✅ | ✅ |
 | `PUT /api/provider/:id` | ❌ | ✅ | ✅ |
 | `DELETE /api/provider/:id` | ❌ | ✅ | ✅ |
@@ -56,8 +60,8 @@
 
 | 接口 | 普通用户 | 管理员 | Root |
 |------|:--:|:--:|:--:|
-| `GET /api/provider/quota` | ✅ | ✅ | ✅ |
-| `GET /api/provider/:id/quota` | ✅ | ✅ | ✅ |
+| `GET /api/provider/quota` | ❌ | ✅ | ✅ |
+| `GET /api/provider/:id/quota` | ❌ | ✅ | ✅ |
 | `POST /api/provider/:id/quota/refresh` | ❌ | ✅ | ✅ |
 
 ### Model Route 管理
@@ -76,7 +80,7 @@
 
 | 接口 | 普通用户 | 管理员 | Root |
 |------|:--:|:--:|:--:|
-| `GET /api/exposed_model` | ❌ | ✅（本团队） | ✅（全部，带 `team_name`） |
+| `GET /api/exposed_model` | ✅（本团队） | ✅（本团队） | ✅（全部，带 `team_name`） |
 | `GET /api/exposed_model/:id` | ❌ | ✅（本团队） | ✅（全部） |
 | `POST /api/exposed_model` | ❌ | ✅（强制本团队） | ✅（须显式指定 `team_id`） |
 | `PUT /api/exposed_model/:id` | ❌ | ✅（本团队，不能改归属） | ✅（可改 `team_id`） |
@@ -92,32 +96,35 @@
 - **未分配团队的用户**：模型列表为空，管理接口只能建出 403，`/v1/*` 一律拒绝
 - **删除团队**：名下还有模型或路由时返回 409 + 可读文案（外键 `ON DELETE RESTRICT`）
 - **转发前授权闸门**：`/v1/chat/completions`、`/v1/messages`、`/v1/responses` 在匹配路由**之前**校验模型是否在调用者团队的 `exposed_model` 清单中且启用，否则 403（不是 404）。`GET /v1/models` 与闸门同一视角：列表里出现的就是你能调的
-- **`/api/test/*` 不加闸门**：管理页的连通性测试要能测任意团队的模型；请求体里的 `team_id` 决定按哪个团队的路由匹配，缺省回落到调用者自己的团队
-- **已知不一致**：`/api/*` 的 team 取自 JWT claim，`/v1/*` 每次从库里读 `users.team_id`。改了用户的团队归属后，重新登录前这两条路径的判定会不同
-- **本次未做**：`/api/logs`、`/api/stats/*` 对 role > 2 只按 `user_id` 过滤，团队管理员仍能看到所有团队的流量
+- **测试接口**仅允许 Root 指定其他团队。管理员可以测试本团队尚未开放的模型，普通用户还需通过与 `/v1/*` 相同的模型授权检查。
+- **认证**在两类入口均校验当前用户和团队。改密、角色或团队变化后需重新登录。
 
 ### 日志与会话
 
+团队按日志所属用户的**当前团队**判断。转组后，历史日志随用户进入新团队的可见范围。没有可关联用户的历史记录仅 Root 可见。
+
 | 接口 | 普通用户 | 管理员 | Root |
 |------|:--:|:--:|:--:|
-| `GET /api/logs` | ✅（仅自己） | ✅（全部） | ✅（全部） |
-| `GET /api/logs/:id` | ✅（仅自己） | ✅（全部） | ✅（全部） |
-| `DELETE /api/logs/:id` | ❌ | ✅ | ✅ |
-| `GET /api/logs/today_stats` | ✅（仅自己） | ✅（全部） | ✅（全部） |
-| `GET /api/logs/status_codes` | ✅（全部） | ✅（全部） | ✅（全部） |
-| `GET /api/stats/daily_tokens` | ✅（仅自己） | ✅（全部） | ✅（全部） |
-| `GET /api/sessions` | ✅（仅自己） | ✅（全部） | ✅（全部） |
-| `GET /api/sessions/:id` | ✅（仅自己） | ✅（全部） | ✅（全部） |
-| `DELETE /api/sessions/:id` | ❌ | ✅ | ✅ |
+| `GET /api/logs` | ✅（仅自己） | ✅（本团队） | ✅（全部） |
+| `GET /api/logs/:id` | ✅（仅自己） | ✅（本团队） | ✅（全部） |
+| `DELETE /api/logs[/:id]` | ❌ | ✅（本团队） | ✅ |
+| `GET /api/logs/today_stats` | ✅（仅自己） | ✅（本团队） | ✅（全部） |
+| `GET /api/logs/status_codes` | ✅（仅自己） | ✅（本团队） | ✅（全部） |
+| `GET /api/stats/daily_tokens` | ✅（仅自己） | ✅（本团队） | ✅（全部） |
+| `GET /api/sessions` | ✅（仅自己） | ✅（本团队） | ✅（全部） |
+| `GET /api/sessions/:id` | ✅（仅自己） | ✅（本团队） | ✅（全部） |
+| `DELETE /api/sessions/:id` | ❌ | ✅（本团队） | ✅ |
 
 ### 用户管理
 
 | 接口 | 普通用户 | 管理员 | Root |
 |------|:--:|:--:|:--:|
-| `GET /api/auth/users` | ❌ | ✅ | ✅ |
-| `DELETE /api/auth/users/:id` | ❌ | ✅（仅普通用户） | ✅（管理员和普通用户） |
+| `GET /api/auth/users` | ❌ | ✅（本团队） | ✅ |
+| `DELETE /api/auth/users/:id` | ❌ | ✅（本团队普通用户） | ✅（管理员和普通用户） |
+| `PUT /api/auth/users/:id/team` | ❌ | ✅（本团队普通用户，限本团队或解除归属） | ✅ |
+| `PUT /api/auth/users/:id/role` | ❌ | ❌ | ✅（管理员和普通用户） |
 
-### 隐身测试
+### 模型连通性测试
 
 | 接口 | 普通用户 | 管理员 | Root |
 |------|:--:|:--:|:--:|
@@ -130,7 +137,6 @@
 |------|:--:|:--:|:--:|
 | 全局系统配置 | ❌ | ❌ | ✅ |
 | 自定义 OAuth / OIDC | ❌ | ❌ | ✅ |
-| 升降管理员 | ❌ | ❌ | ✅ |
 
 ---
 
@@ -138,14 +144,12 @@
 
 | 页面 | 普通用户 | 管理员 | Root |
 |------|:--:|:--:|:--:|
-| Playground（测试） | ✅ | ✅ | ✅ |
-| 模型总览 | ✅ | ✅ | ✅ |
-| Provider / 路由 / 模型配置页 | 只读 | ✅ | ✅ |
-| 日志 / 会话 | 仅自己 | ✅ | ✅ |
-| 统计面板 | 仅自己 | ✅ | ✅ |
-| API Key 管理 | 仅自己 | ✅ | ✅ |
-| 用户管理 | ❌ | ✅ | ✅ |
-| 系统设置 | ❌ | ❌ | ✅ |
+| 模型列表 | 本团队只读 | 本团队 | 全部 |
+| Provider / 路由 / 团队管理 | ❌ | ✅ | ✅ |
+| 日志 / 会话 | 仅自己 | 本团队 | 全部 |
+| 统计面板 | 仅自己 | 本团队 | 全部 |
+| API Key 管理 | 仅自己 | 仅自己 | 仅自己 |
+| 用户管理 | ❌ | 本团队 | 全部 |
 
 ---
 
@@ -153,7 +157,6 @@
 
 1. `users` 表新增 `role` 字段（INT，默认 3）
 2. 认证中间件解析角色并注入 context
-3. 每个 handler 入口做角色校验，admin 及以上才能执行写操作
-4. 日志/会话查询自动按 user_id 过滤（普通用户仅见自己，管理员见全部）
-5. 首次启动默认创建 root 用户（role=1，替代当前 admin 默认用户）
-6. 前端侧边栏和路由根据角色动态渲染
+3. 后端校验管理权限，并在用户、模型和路由的写操作中检查目标归属。
+4. 空用户表初始化需要配置 `BOOTSTRAP_ROOT_PASSWORD`，创建 Root 后可移除此配置。
+5. 前端侧边栏和路由根据角色动态渲染。

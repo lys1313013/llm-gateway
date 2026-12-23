@@ -13,7 +13,7 @@
 
 - **一套接入，双协议兼容** —— 同一个网关同时暴露 OpenAI `/v1/chat/completions` 与 Anthropic `/v1/messages` 接口，客户端无需关心后端实际协议。
 - **数据库驱动路由** —— 通配符匹配 + 优先级排序，路由规则变更即时生效，无需重启。
-- **完整的可观测性** —— 全量请求/响应日志、对话气泡预览（文本/图片/工具调用直接还原渲染，图片支持 base64 与 URL）、Token 用量统计、每日/每小时趋势图、模型占比饼图。
+- **完整的可观测性** —— 按路由控制请求和响应日志、对话气泡预览（文本/图片/工具调用直接还原渲染，外部图片按需加载）、Token 用量统计、每日/每小时趋势图、模型占比饼图。
 - **开箱即用的管理后台** —— React + Ant Design 构建的 Web UI，厂商、路由、模型、日志、统计一站管理。
 - **流式透明转发** —— SSE 流式响应逐块透传，后台聚合记录，不增加客户端延迟。
 
@@ -42,20 +42,26 @@
 # 1. 启动 PostgreSQL
 docker compose -f docker/docker-compose.db.yml up -d
 
-# 2. 建表 / 升级 schema（必须，且只需在结构变更后跑）
+# 2. 核对本地数据库连接并配置密钥，再执行迁移
 cd backend
+cp -n .env.example .env
+# 在 .env 中填写 JWT_SECRET_KEY 和首次启动所需的 BOOTSTRAP_ROOT_PASSWORD
+# 确认连接目标为本地 PostgreSQL，示例配置使用端口 35432
+go run ./cmd/gateway migrate -status
 go run ./cmd/gateway migrate
 
 # 3. 启动后端（默认端口 5002）
 go run ./cmd/gateway
 
-# 4. 启动管理后台（开发模式，端口 18888）
+# 4. 另开终端，从仓库根目录启动管理后台（端口 18888）
 cd frontend
 nvm install # 按 .nvmrc 安装并切换到 Node.js 24.22.1 LTS
 corepack enable # 使用 package.json 中指定的 pnpm 版本
 pnpm install
 pnpm dev
 ```
+
+`JWT_SECRET_KEY` 至少 32 字节，可用 `openssl rand -hex 32` 独立生成。空用户表首次启动需要单独设置 `BOOTSTRAP_ROOT_PASSWORD`，至少 12 字节且首尾无空白。使用该密码登录 `root`，初始化后从环境配置中移除。已有账号的密码不会自动更新，仍在使用旧默认密码的实例应立即改密。
 
 启动后：
 - **网关接口**：`http://127.0.0.1:5002/v1`
@@ -131,9 +137,11 @@ pnpm dev
 | 字段 | 说明 |
 |------|------|
 | `name` | 厂商名称（唯一） |
-| `base_url` | 接口基础地址 |
-| `api_key` | API 密钥 |
-| `protocol` | `openai` 或 `anthropic` |
+| `openai_base_url` / `anthropic_base_url` / `responses_base_url` | 各协议的接口地址 |
+| `api_key` | 上游 API 密钥，仅写入 |
+| `quota_access_token` / `quota_refresh_token` | 额度凭据，成对更新 |
+
+接口只返回凭据是否已配置。地址和额度配置不变时，编辑表单留空会保留当前凭据。修改目标地址或额度配置时，需重新输入受影响的凭据，或显式传入 `clear_api_key` / `clear_quota_tokens` 清除。单独切换启用状态只需提交 `is_active`。上游凭据仍需保存在数据库中用于转发，请限制数据库和备份的访问权限。
 
 ### 模型路由（Model Route）
 
@@ -151,6 +159,12 @@ pnpm dev
 | `team_id` | 所属团队（必填）。路由按团队隔离，**没有公共路由** |
 
 **匹配逻辑**：只在该团队的路由里按优先级降序遍历启用规则，用通配符匹配模型名，OpenAI / Anthropic / Responses 协议路由相互隔离，命中首条即停止，无匹配则返回 404。
+
+请求体上限为 100 MiB，超限返回 413。上游转发和连通性探测不自动跟随重定向。会话标识超过 128 个字符或包含无效 UTF-8 时，使用带 `sha256:` 前缀的摘要分组。
+
+- 关闭 `log_requests` 会停止保存请求正文、请求头和消息预览。关闭 `log_responses` 会停止保存响应正文、响应头和原始用量。两项都关闭时仍记录用户、Key ID、会话、模型、耗时、状态、错误摘要和 Token 数。设置只影响新请求。
+- SSE 逐块转发。日志聚合对单事件和累计内容各设 4 MiB 上限，超限不截断客户端流。大事件中的用量可能丢失。流已开始后若发生错误，统计会结合错误信息判断成功与否。
+- 优先采用上游用量。缺失时按本地词表估算，依次检查 `TIKTOKEN_CACHE_DIR`、`DATA_GYM_CACHE_DIR` 或临时目录的 `data-gym-cache`。没有可用词表时按长度估算，不在线下载。补充词表后重启服务。截断内容和多模态用量可能存在偏差。
 
 ### 暴露模型（Exposed Model）
 
@@ -177,7 +191,7 @@ pnpm dev
 
 Token 统计按 `DB_TIMEZONE` 包含起止日期，单日按小时、多日按天展示。`data.api_keys` 按调用网关的 Key ID 汇总请求次数、输入、输出和总 Token，返回所属用户、当前名称和脱敏前缀。传入正整数 `api_key_id` 可同时筛选时间趋势、模型分布和 Key 用量。普通用户仅看自己，管理员仅看本团队，root 可看全部。
 
-升级前执行 `gateway migrate` 应用 v4，更新后的网关将认证得到的 Key ID 写入 `api_logs.api_key_id`。已删除的 Key 按原 ID 保留统计。旧版网关写入的日志没有 Key ID，按用户单列为「未记录 Key」，计入总量。统计仅覆盖已落库且未删除的请求日志。
+自 v4 起，网关将认证得到的 Key ID 写入 `api_logs.api_key_id`。已删除的 Key 按原 ID 保留统计。旧版网关写入的日志没有 Key ID，按用户单列为「未记录 Key」，计入总量。统计仅覆盖已落库且未删除的请求日志。
 
 请求日志的 `request_search` 和 `response_search` 分别在请求、返回 JSON 内容中做不区分大小写的字面包含匹配（`%`、`_` 不作为通配符），同时传入时按 AND 组合。时间条件筛选 `created_at`，使用带时区的 RFC3339 时间，起始边界包含、结束边界不包含，也支持只传一端；页面按本地时区选择，将结束时间转换为下一秒的开头，包含用户所选的完整结束秒。列表和总数共用筛选条件，翻页、刷新保留已应用的条件。
 
@@ -189,12 +203,14 @@ Token 统计按 `DB_TIMEZONE` 包含起止日期，单日按小时、多日按�
 
 ## 使用示例
 
+在管理后台创建个人 API Key，安全保存首次显示的完整值，并将其注入环境变量 `GATEWAY_API_KEY`。示例中的模型需在调用者团队启用，并配置对应路由。
+
 ### OpenAI 协议
 
 ```bash
 curl http://127.0.0.1:5002/v1/chat/completions \
   -H "Content-Type: application/json" \
-  -H "Authorization: Bearer any-key" \
+  -H "Authorization: Bearer $GATEWAY_API_KEY" \
   -d '{
     "model": "gpt-4-turbo",
     "messages": [{"role": "user", "content": "你好"}]
@@ -202,9 +218,10 @@ curl http://127.0.0.1:5002/v1/chat/completions \
 ```
 
 ```python
+import os
 from openai import OpenAI
 
-client = OpenAI(base_url="http://127.0.0.1:5002/v1", api_key="any-key")
+client = OpenAI(base_url="http://127.0.0.1:5002/v1", api_key=os.environ["GATEWAY_API_KEY"])
 resp = client.chat.completions.create(
     model="gpt-4-turbo",
     messages=[{"role": "user", "content": "你好"}],
@@ -217,7 +234,7 @@ print(resp.choices[0].message.content)
 ```bash
 curl http://127.0.0.1:5002/v1/messages \
   -H "Content-Type: application/json" \
-  -H "x-api-key: any-key" \
+  -H "x-api-key: $GATEWAY_API_KEY" \
   -H "anthropic-version: 2023-06-01" \
   -d '{
     "model": "claude-sonnet-4-20250514",
@@ -227,9 +244,10 @@ curl http://127.0.0.1:5002/v1/messages \
 ```
 
 ```python
+import os
 import anthropic
 
-client = anthropic.Anthropic(base_url="http://127.0.0.1:5002", api_key="any-key")
+client = anthropic.Anthropic(base_url="http://127.0.0.1:5002", api_key=os.environ["GATEWAY_API_KEY"])
 msg = client.messages.create(
     model="claude-sonnet-4-20250514",
     max_tokens=1024,
@@ -244,7 +262,11 @@ print(msg.content[0].text)
 
 ## 数据库迁移
 
-结构变更走**显式迁移**，不在应用启动路径上：
+**升级到 v5 前**请核对目标库、备份数据并停止旧版写入。v5 会清空 `api_keys.key_value` 中的历史明文，保留哈希和前缀。已有 Key 仍可调用，无法再从后台找回完整值，遗失时需换发。迁移不清理历史日志或备份。v5 同时补齐路由空值，默认超时为 -1、优先级为 0、日志开关为开、原来启用状态为空的路由保持禁用。
+
+Compose 部署需在 `docker/.env` 配置 `GATEWAY_IMAGE_TAG`，使用前后端都已发布的同一完整 Git 提交 SHA。迁移任务与后端共用镜像。后端就绪检查 `gateway -healthcheck` 请求 `/api/healthz`，数据库不可用时返回 HTTP 503。
+
+手动部署时从 `backend/` 目录执行显式迁移。服务启动只检查版本。
 
 ```bash
 go run ./cmd/gateway migrate            # 应用缺失的版本

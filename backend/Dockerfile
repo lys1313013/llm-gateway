@@ -28,8 +28,7 @@ COPY config/provider_presets.json /app/config/provider_presets.json
 USER nonroot:nonroot
 EXPOSE 5001
 
-# Healthcheck via wget (distroless has no curl)
-# distroless doesn't ship wget either; rely on orchestrator healthcheck.
+# Compose runs /app/gateway -healthcheck against the serving process.
 
 ENV PORT=5001
 

@@ -35,7 +35,7 @@ services:
   # 它，靠 DB_CONNECT_TIMEOUT 的重试窗口等。
   # ---------------------------------------------------------------------------
   migrate:
-    image: crpi-yvha9coypdedaafa.cn-beijing.personal.cr.aliyuncs.com/lys1313013/llm-gateway-backend:latest
+    image: crpi-yvha9coypdedaafa.cn-beijing.personal.cr.aliyuncs.com/lys1313013/llm-gateway-backend:${GATEWAY_IMAGE_TAG:?Set GATEWAY_IMAGE_TAG to the release commit SHA}
     container_name: llm_gateway_migrate
     # 镜像 ENTRYPOINT 已是 /app/gateway，这里只传子命令。
     command: ["migrate"]
@@ -50,13 +50,15 @@ services:
   # Listens on container port 5001, which the frontend nginx proxies to.
   # ---------------------------------------------------------------------------
   backend:
-    image: crpi-yvha9coypdedaafa.cn-beijing.personal.cr.aliyuncs.com/lys1313013/llm-gateway-backend:latest
+    image: crpi-yvha9coypdedaafa.cn-beijing.personal.cr.aliyuncs.com/lys1313013/llm-gateway-backend:${GATEWAY_IMAGE_TAG:?Set GATEWAY_IMAGE_TAG to the release commit SHA}
     container_name: llm_gateway_backend
     networks:
       default:
         aliases:
           - backend
-    environment: *db-env
+    environment:
+      <<: *db-env
+      BOOTSTRAP_ROOT_PASSWORD: ${BOOTSTRAP_ROOT_PASSWORD:-}
     ports:
       - "${BACKEND_HOST_PORT:-33352}:5001"
     extra_hosts:
@@ -69,7 +71,7 @@ services:
       migrate:
         condition: service_completed_successfully
     healthcheck:
-      test: ["CMD", "/app/gateway", "-version"]
+      test: ["CMD", "/app/gateway", "-healthcheck"]
       interval: 30s
       timeout: 5s
       retries: 3
@@ -84,8 +86,11 @@ services:
   # nginx.conf proxies /api and /v1 to host `backend:5001`.
   # ---------------------------------------------------------------------------
   frontend:
-    image: crpi-yvha9coypdedaafa.cn-beijing.personal.cr.aliyuncs.com/lys1313013/llm-gateway-frontend:latest
+    image: crpi-yvha9coypdedaafa.cn-beijing.personal.cr.aliyuncs.com/lys1313013/llm-gateway-frontend:${GATEWAY_IMAGE_TAG:?Set GATEWAY_IMAGE_TAG to the release commit SHA}
     container_name: llm_gateway_frontend
+    depends_on:
+      backend:
+        condition: service_healthy
     ports:
       - "${FRONTEND_HOST_PORT:-33380}:80"
     restart: always

@@ -1,0 +1,8 @@
+.env
+.env.*
+bin/
+dist/
+tmp/
+gateway
+*.test
+*.out

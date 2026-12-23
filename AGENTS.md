@@ -9,12 +9,18 @@ LLM Gateway — 兼容 OpenAI 和 Anthropic 双协议的大模型 API 网关。G
 ## 快速启动
 
 ```bash
-docker-compose -f docker/docker-compose.db.yml up -d   # PostgreSQL
-cd backend && go run ./cmd/gateway                      # 后端 :5002
+docker compose -f docker/docker-compose.db.yml up -d
+cd backend
+cp -n .env.example .env
+# 填写 JWT_SECRET_KEY，空库另设 BOOTSTRAP_ROOT_PASSWORD，先核对本地数据库目标
+go run ./cmd/gateway migrate -status
+go run ./cmd/gateway migrate
+go run ./cmd/gateway                                    # 后端 :5002
+# 在另一终端从仓库根目录启动前端
 cd frontend && pnpm install && pnpm dev                 # 前端 :18888
 ```
 
-默认管理员: `root` / `llm_gateway`。前端 Vite 将 `/api`、`/v1` 代理到 `localhost:5002`。
+初始管理员为 `root`，密码使用首次启动时设置的 `BOOTSTRAP_ROOT_PASSWORD`。前端 Vite 将 `/api`、`/v1` 代理到 `localhost:5002`。
 
 ## 架构要点
 
@@ -31,7 +37,7 @@ cd frontend && pnpm install && pnpm dev                 # 前端 :18888
 
 ### 代理转发
 
-`proxy.HandleOpenAI()` / `proxy.HandleAnthropic()` 修改请求体 model 字段后转发上游。流式 SSE 逐块透传，`io.ReadCloser` wrapper 在 EOF 时聚合 chunk 写入 `api_logs`。流式日志写入使用 `context.Background()`（请求 ctx 可能已被取消）。超时由 `model_route.timeout` 控制，`-1` = 永不超时。
+`proxy.HandleOpenAI()` / `proxy.HandleAnthropic()` 修改请求体 model 字段后转发上游。流式 SSE 逐块透传并增量聚合，`io.ReadCloser` 在 `Close` 时写入 `api_logs`。日志写入使用独立的 5 秒超时（请求 ctx 可能已被取消）。超时由 `model_route.timeout` 控制，`-1` = 永不超时。
 
 ### 数据库与迁移
 
@@ -49,7 +55,7 @@ cd frontend && pnpm install && pnpm dev                 # 前端 :18888
 
 - `buildConversation(request, response, protocol)` 把 OpenAI / Anthropic 两种协议的请求+响应统一还原成 `Message[]`
 - 协议判定：`protocol` 字段（`openai`/`anthropic`）优先；缺失时 `detectAnthropicRequest()` 按内容特征探测——顶层 `system` 字段或 `image`/`tool_use`/`tool_result`/`thinking` 类型的 part 判 Anthropic，`image_url`/`input_audio`/`file` part 或 `tool_calls` 字段判 OpenAI。**注意**：OpenAI 多模态消息的 content 也是数组，不能仅凭数组 content 判定（曾因此把 OpenAI 图片请求误判成 Anthropic，显示为「未知类型内容块」）
-- 图片块由 `extractImageSrc()` 提取可渲染地址（OpenAI `image_url.url`、Anthropic base64 source 拼 `data:` URI、URL source 原样透出），有 `src` 时前端直接 `<Image>` 渲染，否则显示占位标签
+- 图片块由 `extractImageSrc()` 提取可渲染地址（OpenAI `image_url.url`、Anthropic base64 source 拼 `data:` URI、URL source 原样透出），外部图片需用户主动加载，缺少有效地址时显示占位标签
 - Anthropic `tool_result` 内容为数组时，其中的图片 part 拆分为独立 image 块
 
 测试：`cd frontend && pnpm test`（Vitest），用例在 `conversationNormalize.test.ts`。改归一化逻辑前请先跑测试。
