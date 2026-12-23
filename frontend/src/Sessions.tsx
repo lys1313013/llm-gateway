@@ -5,7 +5,8 @@ import {
 import type { TableColumnsType } from 'antd'
 import { CopyOutlined, ReloadOutlined, SearchOutlined } from '@ant-design/icons'
 import dayjs from 'dayjs'
-import { apiFetch } from './api'
+import { apiFetch, canDeleteLogs } from './api'
+import { useLatestRequest } from './useLatestRequest'
 
 const { Title, Text } = Typography
 
@@ -54,6 +55,9 @@ const copyText = (text: string) => {
 }
 
 const Sessions = () => {
+  const canDelete = canDeleteLogs()
+  const { start: startQuery } = useLatestRequest()
+  const [deleting, setDeleting] = useState(false)
   const [sessions, setSessions] = useState<SessionSummary[]>([])
   const [loading, setLoading] = useState(false)
   const [total, setTotal] = useState(0)
@@ -62,6 +66,7 @@ const Sessions = () => {
   const [appliedQuery, setAppliedQuery] = useState('')
 
   const fetchSessions = useCallback(async (page = 1, q = '') => {
+    const signal = startQuery()
     setLoading(true)
     try {
       const params = new URLSearchParams({
@@ -69,26 +74,27 @@ const Sessions = () => {
         offset: String((page - 1) * PAGE_SIZE),
       })
       if (q) params.append('q', q)
-      const res = await apiFetch(`/api/sessions?${params}`)
+      const res = await apiFetch(`/api/sessions?${params}`, { signal })
       const json = await res.json()
-      if (json.success) {
-        setSessions((json.data as SessionSummary[]) ?? [])
-        setTotal(json.total ?? 0)
-      } else {
-        message.error(json.message || '获取会话列表失败')
-      }
+      if (signal.aborted) return
+      if (!res.ok || !json.success) throw new Error(json.message || '获取会话列表失败')
+      setSessions((json.data as SessionSummary[]) ?? [])
+      setTotal(json.total ?? 0)
     } catch (e) {
+      if (signal.aborted) return
+      setSessions([])
+      setTotal(0)
       console.error('获取会话列表失败:', e)
       message.error('获取会话列表失败')
     } finally {
-      setLoading(false)
+      if (!signal.aborted) setLoading(false)
     }
-  }, [])
+  }, [startQuery])
 
   useEffect(() => {
     // queueMicrotask 延迟到 effect 同步阶段之后执行，避免在 effect 体内同步 setState
-    queueMicrotask(() => void fetchSessions(1, appliedQuery))
-  }, [fetchSessions, appliedQuery])
+    queueMicrotask(() => void fetchSessions())
+  }, [fetchSessions])
 
   const handleRefresh = () => {
     void fetchSessions(currentPage, appliedQuery)
@@ -97,12 +103,14 @@ const Sessions = () => {
   const handleSearch = () => {
     setCurrentPage(1)
     setAppliedQuery(query.trim())
+    void fetchSessions(1, query.trim())
   }
 
   const handleReset = () => {
     setCurrentPage(1)
     setQuery('')
     setAppliedQuery('')
+    void fetchSessions()
   }
 
   const handlePageChange = (page: number) => {
@@ -111,6 +119,8 @@ const Sessions = () => {
   }
 
   const handleDelete = async (record: SessionSummary) => {
+    if (!canDelete || loading || deleting) return
+    setDeleting(true)
     try {
       const res = await apiFetch(
         `/api/sessions/${encodeURIComponent(record.session_id)}`,
@@ -128,10 +138,12 @@ const Sessions = () => {
       const wasLast = sessions.length === 1 && currentPage > 1
       const nextPage = wasLast ? currentPage - 1 : currentPage
       if (wasLast) setCurrentPage(nextPage)
-      void fetchSessions(nextPage, appliedQuery)
+      await fetchSessions(nextPage, appliedQuery)
     } catch (e) {
       console.error('删除会话失败:', e)
       message.error('删除会话失败')
+    } finally {
+      setDeleting(false)
     }
   }
 
@@ -234,6 +246,7 @@ const Sessions = () => {
           <Space size={4}>
             {p.openai && <Tag color="blue">{`openai×${p.openai}`}</Tag>}
             {p.anthropic && <Tag color="orange">{`anthropic×${p.anthropic}`}</Tag>}
+            {p.responses && <Tag color="purple">{`responses×${p.responses}`}</Tag>}
           </Space>
         )
       },
@@ -247,11 +260,11 @@ const Sessions = () => {
           <Button
             type="link"
             size="small"
-            onClick={() => { window.location.hash = `#/sessions/${record.session_id}` }}
+            onClick={() => { window.location.hash = `#/sessions/${encodeURIComponent(record.session_id)}` }}
           >
             查看详情
           </Button>
-          <Popconfirm
+          {canDelete && !loading && <Popconfirm
             title={
               <span>
                 确定删除会话 <Text code style={{ fontSize: 12 }}>{truncate(record.session_id, 6, 3)}</Text> 吗？
@@ -265,14 +278,14 @@ const Sessions = () => {
             onConfirm={() => handleDelete(record)}
           >
             <Button type="link" size="small" danger>删除</Button>
-          </Popconfirm>
+          </Popconfirm>}
         </Space>
       ),
     },
   ]
 
   return (
-    <div>
+    <div inert={deleting}>
       <div
         style={{
           marginBottom: 24,

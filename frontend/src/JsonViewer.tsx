@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import Editor, { DiffEditor } from '@monaco-editor/react'
 import { Switch, Typography, theme } from 'antd'
 import { useTheme } from './theme/ThemeContext'
@@ -78,13 +78,8 @@ function parseViewerContent(value: unknown): ParsedContent {
   }
 }
 
-function viewerStringify(value: unknown): string {
-  const parsed = parseViewerContent(value)
-  return parsed.content
-}
-
 function JsonViewer({ title, value, height = '70vh', style }: JsonViewerProps) {
-  const viewerContent = parseViewerContent(value)
+  const viewerContent = useMemo(() => parseViewerContent(value), [value])
   const { isDark } = useTheme()
   const { token } = theme.useToken()
 
@@ -143,13 +138,10 @@ function DiffJsonViewer({
   height = '70vh',
   style,
 }: DiffJsonViewerProps) {
-  const leftParsed = parseViewerContent(left)
-  const rightParsed = parseViewerContent(right)
+  const leftParsed = useMemo(() => parseViewerContent(left), [left])
+  const rightParsed = useMemo(() => parseViewerContent(right), [right])
   const language: 'json' | 'plaintext' =
     leftParsed.language === 'json' && rightParsed.language === 'json' ? 'json' : 'plaintext'
-
-  const leftStr = viewerStringify(left)
-  const rightStr = viewerStringify(right)
 
   const [sideBySide, setSideBySide] = useState(true)
   const [wordWrap, setWordWrap] = useState(false)
@@ -199,8 +191,8 @@ function DiffJsonViewer({
           key={`${sideBySide}-${wordWrap}`} // Force remount to bypass Monaco bugs when toggling options
           height={height}
           language={language}
-          original={leftStr}
-          modified={rightStr}
+          original={leftParsed.content}
+          modified={rightParsed.content}
           theme={isDark ? 'vs-dark' : 'vs'}
           options={{
             readOnly: true,

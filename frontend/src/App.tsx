@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from 'react'
-import { Layout, Menu, Button, Dropdown, Tooltip, theme } from 'antd'
+import { lazy, Suspense, useCallback, useEffect, useState } from 'react'
+import { Layout, Menu, Button, Dropdown, Spin, Tooltip, theme } from 'antd'
 import {
   FileTextOutlined,
   BarChartOutlined,
@@ -17,24 +17,24 @@ import {
   MenuFoldOutlined,
   MenuUnfoldOutlined,
 } from '@ant-design/icons'
-import TokenStats from './TokenStats'
-import ConfigProvider from './ConfigProvider'
-import ConfigRoute from './ConfigRoute'
-import ConfigExposedModel from './ConfigExposedModel'
-import LogViewer from './LogViewer'
-import ApiKeys from './ApiKeys'
 import Login from './Login'
 import Register from './Register'
 import ChangePassword from './ChangePassword'
-import Sessions from './Sessions'
-import SessionDetail from './SessionDetail'
-import UserManagement from './UserManagement'
-import TeamManagement from './TeamManagement'
 import { isAuthenticated, removeToken, getCurrentUser } from './api'
 import { useTheme } from './theme/ThemeContext'
 import './App.css'
 
 const { Content } = Layout
+const TokenStats = lazy(() => import('./TokenStats'))
+const ConfigProvider = lazy(() => import('./ConfigProvider'))
+const ConfigRoute = lazy(() => import('./ConfigRoute'))
+const ConfigExposedModel = lazy(() => import('./ConfigExposedModel'))
+const LogViewer = lazy(() => import('./LogViewer'))
+const ApiKeys = lazy(() => import('./ApiKeys'))
+const Sessions = lazy(() => import('./Sessions'))
+const SessionDetail = lazy(() => import('./SessionDetail'))
+const UserManagement = lazy(() => import('./UserManagement'))
+const TeamManagement = lazy(() => import('./TeamManagement'))
 const SIDEBAR_STORAGE_KEY = 'llm-gateway-sidebar-collapsed'
 
 const ALL_KEYS = [
@@ -57,7 +57,13 @@ type HashRoute = { page: PageKey | AuthPage | null; id?: string }
 function getHashRoute(): HashRoute {
   const raw = window.location.hash.replace(/^#\/?/, '')
   const [page, ...rest] = raw.split('/')
-  return { page: (page || null) as HashRoute['page'], id: rest.length ? rest.join('/') : undefined }
+  let id = rest.join('/')
+  try {
+    id = decodeURIComponent(id)
+  } catch {
+    // Allow old links with unescaped '%' characters.
+  }
+  return { page: (page || null) as HashRoute['page'], id: id || undefined }
 }
 
 const contentMap: Record<PageKey, React.ReactNode> = {
@@ -101,6 +107,7 @@ const App = () => {
       // Re-check auth on navigation
       const page = route.page
       if (!isAuthenticated() && page !== 'login' && page !== 'register') {
+        setAuthed(false)
         window.location.hash = '#/login'
       }
     }
@@ -273,12 +280,15 @@ const App = () => {
       </div>
       <Layout style={{ marginLeft: sidebarWidth, background: token.colorBgLayout }}>
         <Content style={{ padding: 24, background: token.colorBgLayout, minHeight: '100vh' }}>
-          {isSessionDetail ? <SessionDetail sessionId={hashRoute.id!} /> : contentMap[activeKey]}
+          <Suspense fallback={<Spin style={{ display: 'block', marginTop: 48 }} />}>
+            {isSessionDetail ? <SessionDetail key={hashRoute.id} sessionId={hashRoute.id!} /> : contentMap[activeKey]}
+          </Suspense>
         </Content>
       </Layout>
       <ChangePassword
         open={changePasswordOpen}
         onClose={() => setChangePasswordOpen(false)}
+        onChanged={handleLogout}
       />
     </Layout>
   )

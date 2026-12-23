@@ -1,5 +1,5 @@
-import { useMemo } from 'react'
-import { Empty, Image, Space, Tag, Tooltip, Typography, theme } from 'antd'
+import { useMemo, useState } from 'react'
+import { Button, Empty, Image, Space, Tag, Tooltip, Typography, theme } from 'antd'
 import {
   RobotOutlined, UserOutlined, ToolOutlined,
   PictureOutlined, CodeOutlined, BulbOutlined,
@@ -108,11 +108,28 @@ function TextBlock({ text }: { text: string }) {
 
 function ImageBlock({ mediaType, src }: { mediaType?: string; src?: string }) {
   const { isDark } = useTheme()
-  if (src) {
+  const [approved, setApproved] = useState<string>()
+  const inline = src && /^data:image\/(?:png|jpe?g|gif|webp|avif|bmp);base64,/i.test(src)
+  const remote = src && !inline && URL.canParse(src) ? new URL(src) : null
+  const allowed = remote && ['https:', 'http:'].includes(remote.protocol) && !remote.username && !remote.password
+  if (allowed && approved !== remote.href) {
+    return (
+      <Space orientation="vertical" size={4}>
+        <Text type="secondary" style={{ overflowWrap: 'anywhere' }}>
+          加载图片会向 {remote.origin} 发送请求并暴露你的 IP 地址。
+        </Text>
+        <Button size="small" icon={<PictureOutlined />} onClick={() => setApproved(remote.href)}>
+          加载外部图片
+        </Button>
+      </Space>
+    )
+  }
+  if (src && (inline || allowed)) {
     return (
       <div>
         <Image
           src={src}
+          referrerPolicy="no-referrer"
           alt={mediaType ? `图片 (${mediaType})` : '图片'}
           style={{ maxWidth: 320, maxHeight: 320, borderRadius: 6, objectFit: 'contain' }}
           preview={{ mask: <PictureOutlined /> }}

@@ -5,9 +5,11 @@ import { ClusterOutlined, DeleteOutlined, EyeOutlined } from '@ant-design/icons'
 import dayjs from 'dayjs'
 import type { Dayjs } from 'dayjs'
 import JsonViewer from './JsonViewer'
-import ConversationPreview from './ConversationPreview'
+import LogDetailPayload from './LogDetailPayload'
 import LogStatusTag from './LogStatusTag'
-import { apiFetch, getCurrentUser } from './api'
+import { apiFetch, canDeleteLogs } from './api'
+import { useLogDetail } from './useLogDetail'
+import { useLatestRequest } from './useLatestRequest'
 
 const { Title, Text } = Typography
 
@@ -60,7 +62,7 @@ type LogFilters = {
 }
 
 const LogViewer = () => {
-  const canDelete = [1, 2].includes(getCurrentUser()?.role ?? 99)
+  const canDelete = canDeleteLogs()
   const [selectedIds, setSelectedIds] = useState<number[]>([])
   const [deleting, setDeleting] = useState(false)
   const deleteInFlight = useRef(false)
@@ -68,16 +70,16 @@ const LogViewer = () => {
   const [pageSize, setPageSize] = useState(20)
   const [logs, setLogs] = useState<LogRecord[]>([])
   const [loading, setLoading] = useState(false)
-  const [modalVisible, setModalVisible] = useState(false)
-  const [currentLog, setCurrentLog] = useState<LogRecord | null>(null)
-  const activeLogDetail = useRef<{ id: number; controller: AbortController } | null>(null)
-  const [headersModalVisible, setHeadersModalVisible] = useState(false)
+  const {
+    currentLog, detailStatus, modalVisible, headersModalVisible, setHeadersModalVisible,
+    handleViewDetails, closeLogDetails, closeDeletedLogDetails,
+  } = useLogDetail<LogRecord>()
   const [filterModel, setFilterModel] = useState('')
   const [filterRequest, setFilterRequest] = useState('')
   const [filterResponse, setFilterResponse] = useState('')
   const [filterTimeRange, setFilterTimeRange] = useState<[Dayjs | null, Dayjs | null] | null>(null)
   const [appliedFilters, setAppliedFilters] = useState<LogFilters>({})
-  const fetchSequence = useRef(0)
+  const { start: startQuery } = useLatestRequest()
   const [filterProtocol, setFilterProtocol] = useState<string | undefined>(undefined)
   const [filterStatusCode, setFilterStatusCode] = useState<number | undefined>(undefined)
   const [statusCodeOptions, setStatusCodeOptions] = useState<number[]>([])
@@ -114,7 +116,7 @@ const LogViewer = () => {
   }
 
   const fetchLogs = useCallback(async (page = 1, filters: LogFilters = {}, size = 20) => {
-    const sequence = ++fetchSequence.current
+    const signal = startQuery()
     setLoading(true)
     try {
       const params = new URLSearchParams({
@@ -124,24 +126,26 @@ const LogViewer = () => {
       for (const [key, value] of Object.entries(filters)) {
         if (value !== undefined && value !== '') params.set(key, String(value))
       }
-      const response = await apiFetch(`/api/logs?${params}`)
+      const response = await apiFetch(`/api/logs?${params}`, { signal })
       const result = await response.json()
-      if (sequence !== fetchSequence.current) return
+      if (signal.aborted) return
       if (!response.ok || !result.success) {
         throw new Error(result.message || '获取日志失败')
       }
-      if (result.success) {
-        setLogs((result.data as LogRecord[]) ?? [])
-        setTotal(result.total ?? 0)
-      }
+      setLogs((result.data as LogRecord[]) ?? [])
+      setTotal(result.total ?? 0)
     } catch (error) {
-      if (sequence !== fetchSequence.current) return
+      if (signal.aborted) return
+      setLogs([])
+      setTotal(0)
+      setSelectedIds([])
+      closeLogDetails()
       console.error('获取日志失败:', error)
       message.error(error instanceof Error ? error.message : '获取日志失败')
     } finally {
-      if (sequence === fetchSequence.current) setLoading(false)
+      if (!signal.aborted) setLoading(false)
     }
-  }, [])
+  }, [startQuery, closeLogDetails])
 
   useEffect(() => {
     // queueMicrotask 延迟到 effect 同步阶段之后执行，避免在 effect 体内同步 setState
@@ -150,7 +154,6 @@ const LogViewer = () => {
       void fetchTodayStats()
       void fetchStatusCodes()
     })
-    return () => activeLogDetail.current?.controller.abort()
   }, [fetchLogs])
 
   const handlePageChange = (page: number, size: number) => {
@@ -198,36 +201,8 @@ const LogViewer = () => {
     void fetchLogs(1, {}, pageSize)
   }
 
-  const closeLogDetails = useCallback(() => {
-    activeLogDetail.current?.controller.abort()
-    activeLogDetail.current = null
-    setHeadersModalVisible(false)
-    setModalVisible(false)
-  }, [])
-
-  const handleViewDetails = useCallback(async (record: LogRecord) => {
-    activeLogDetail.current?.controller.abort()
-    const controller = new AbortController()
-    activeLogDetail.current = { id: record.id, controller }
-    setCurrentLog(record)
-    setModalVisible(true)
-    try {
-      const res = await apiFetch(`/api/logs/${record.id}`, { signal: controller.signal })
-      const result = await res.json()
-      if (controller.signal.aborted) return
-      if (!res.ok || !result.success || result.data?.id !== record.id) {
-        throw new Error('日志详情响应无效')
-      }
-      setCurrentLog(result.data as LogRecord)
-    } catch (e) {
-      if (controller.signal.aborted) return
-      console.error('获取日志详情失败:', e)
-      message.error('获取日志详情失败')
-    }
-  }, [])
-
   const handleDelete = useCallback(async (ids: number[]) => {
-    if (deleteInFlight.current || ids.length === 0) return
+    if (deleteInFlight.current || loading || !canDelete || ids.length === 0) return
     deleteInFlight.current = true
     setDeleting(true)
     try {
@@ -241,11 +216,7 @@ const LogViewer = () => {
       const deleted = result.data.deleted_logs as number
       message.success(`已物理删除 ${deleted} 条日志`)
       setSelectedIds(previous => previous.filter(id => !ids.includes(id)))
-      const detail = activeLogDetail.current
-      if (detail && ids.includes(detail.id)) {
-        closeLogDetails()
-        setCurrentLog(null)
-      }
+      closeDeletedLogDetails(ids)
       const nextPage = Math.min(currentPage, Math.max(1, Math.ceil((total - deleted) / pageSize)))
       setCurrentPage(nextPage)
       await Promise.all([fetchLogs(nextPage, appliedFilters, pageSize), fetchTodayStats(), fetchStatusCodes()])
@@ -256,7 +227,7 @@ const LogViewer = () => {
       deleteInFlight.current = false
       setDeleting(false)
     }
-  }, [closeLogDetails, currentPage, pageSize, total, appliedFilters, fetchLogs])
+  }, [closeDeletedLogDetails, currentPage, pageSize, total, appliedFilters, fetchLogs, loading, canDelete])
 
   const columns: TableColumnsType<LogRecord> = useMemo(
     () => [
@@ -375,7 +346,7 @@ const LogViewer = () => {
                 type="link"
                 size="small"
                 style={{ padding: 0, fontFamily: 'monospace', fontSize: 12 }}
-                onClick={() => { window.location.hash = `#/sessions/${sid}` }}
+                onClick={() => { window.location.hash = `#/sessions/${encodeURIComponent(sid)}` }}
               >
                 {truncateId(sid)}
               </Button>
@@ -398,7 +369,7 @@ const LogViewer = () => {
               aria-label="查看详情"
               onClick={() => handleViewDetails(record)}
             />
-            {canDelete && <Popconfirm
+            {canDelete && !loading && <Popconfirm
               title={`确定物理删除日志 #${record.id} 吗？此操作不可恢复。`}
               okText="删除"
               okButtonProps={{ danger: true }}
@@ -419,7 +390,7 @@ const LogViewer = () => {
         ),
       },
     ],
-    [handleViewDetails, handleDelete, canDelete, deleting],
+    [handleViewDetails, handleDelete, canDelete, deleting, loading],
   )
 
   return (
@@ -583,16 +554,16 @@ const LogViewer = () => {
                   icon={<ClusterOutlined />}
                   onClick={() => {
                     const sid = currentLog.session_id
-                    if (sid) window.location.hash = `#/sessions/${sid}`
+                    if (sid) window.location.hash = `#/sessions/${encodeURIComponent(sid)}`
                   }}
                 >
                   查看该会话
                 </Button>
               )}
-              <Button size="small" onClick={() => setHeadersModalVisible(true)}>
+              <Button size="small" disabled={detailStatus !== 'ready'} onClick={() => setHeadersModalVisible(true)}>
                 查看请求头
               </Button>
-              {currentLog && canDelete && (
+              {currentLog && canDelete && !loading && detailStatus === 'ready' && (
                 <Popconfirm
                   title={`确定物理删除日志 #${currentLog.id} 吗？此操作不可恢复。`}
                   okText="删除"
@@ -607,6 +578,7 @@ const LogViewer = () => {
           </div>
         }
         open={modalVisible}
+        destroyOnHidden
         onCancel={closeLogDetails}
         footer={null}
         width="100%"
@@ -673,32 +645,11 @@ const LogViewer = () => {
               </div>
             )}
 
-            <div
-              style={{
-                display: 'flex',
-                gap: 16,
-                alignItems: 'stretch',
-                flexWrap: 'wrap',
-              }}
-            >
-              <JsonViewer
-                title="Request Data"
-                value={currentLog.request_data}
-                height="70vh"
-                style={{ flex: '1 1 360px', minWidth: 320 }}
-              />
-              <JsonViewer
-                title="Response Data"
-                value={currentLog.response_data}
-                height="70vh"
-                style={{ flex: '1 1 360px', minWidth: 320 }}
-              />
-              <ConversationPreview
-                requestData={currentLog.request_data}
-                responseData={currentLog.response_data}
-                protocol={currentLog.protocol}
-              />
-            </div>
+            <LogDetailPayload
+              log={currentLog}
+              status={detailStatus}
+              onRetry={() => handleViewDetails(currentLog)}
+            />
           </div>
         )}
       </Modal>
@@ -706,6 +657,7 @@ const LogViewer = () => {
       <Modal
         title={`请求头 - 日志 ID: ${currentLog?.id ?? ''}`}
         open={headersModalVisible}
+        destroyOnHidden
         onCancel={() => setHeadersModalVisible(false)}
         footer={null}
         width="min(72vw, 1100px)"

@@ -18,9 +18,11 @@ const protocolColor = (protocol?: string | null): string => {
     default:          return 'blue'
   }
 }
-import ConversationPreview from './ConversationPreview'
+import LogDetailPayload from './LogDetailPayload'
 import LogStatusTag from './LogStatusTag'
-import { apiFetch } from './api'
+import { apiFetch, canDeleteLogs } from './api'
+import { useLogDetail } from './useLogDetail'
+import { useLatestRequest } from './useLatestRequest'
 
 const { Title, Text } = Typography
 
@@ -291,6 +293,9 @@ const CompareMetaCard = ({ left, right }: CompareMetaCardProps) => {
 }
 
 const SessionDetail = ({ sessionId }: Props) => {
+  const canDelete = canDeleteLogs()
+  const { start: startQuery } = useLatestRequest()
+  const { start: startCompare, cancel: cancelCompare } = useLatestRequest()
   const [meta, setMeta] = useState<SessionMeta | null>(null)
   const [logs, setLogs] = useState<SessionLog[]>([])
   const [loading, setLoading] = useState(false)
@@ -298,9 +303,10 @@ const SessionDetail = ({ sessionId }: Props) => {
   const [total, setTotal] = useState(0)
   const [currentPage, setCurrentPage] = useState(1)
 
-  const [modalVisible, setModalVisible] = useState(false)
-  const [headersModalVisible, setHeadersModalVisible] = useState(false)
-  const [currentLog, setCurrentLog] = useState<LogDetail | null>(null)
+  const {
+    currentLog, detailStatus, modalVisible, headersModalVisible, setHeadersModalVisible,
+    handleViewDetails, closeLogDetails, closeDeletedLogDetails,
+  } = useLogDetail<LogDetail>()
 
   // Compare-two-requests state. We keep selected ids in insertion order so
   // the "A" / "B" slot shown in the toolbar and the diff is stable and
@@ -314,6 +320,7 @@ const SessionDetail = ({ sessionId }: Props) => {
   const compareRight = selectedIds.length > 1 ? compareData[selectedIds[1]] : null
 
   const fetchDetail = useCallback(async (page = 1) => {
+    const signal = startQuery()
     setLoading(true)
     setNotFound(false)
     try {
@@ -321,29 +328,36 @@ const SessionDetail = ({ sessionId }: Props) => {
         limit: '100',
         offset: String((page - 1) * 100),
       })
-      const res = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}?${params}`)
+      const res = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}?${params}`, { signal })
+      if (signal.aborted) return
       if (res.status === 404) {
         setNotFound(true)
         setMeta(null)
         setLogs([])
         setTotal(0)
+        setSelectedIds([])
+        closeLogDetails()
         return
       }
       const json = await res.json()
-      if (json.success) {
-        setMeta(json.meta as SessionMeta)
-        setLogs((json.data as SessionLog[]) ?? [])
-        setTotal(json.total ?? 0)
-      } else {
-        message.error(json.message || '获取会话详情失败')
-      }
+      if (signal.aborted) return
+      if (!res.ok || !json.success || json.meta?.session_id !== sessionId) throw new Error(json.message || '获取会话详情失败')
+      setMeta(json.meta as SessionMeta)
+      setLogs((json.data as SessionLog[]) ?? [])
+      setTotal(json.total ?? 0)
     } catch (e) {
+      if (signal.aborted) return
+      setMeta(null)
+      setLogs([])
+      setTotal(0)
+      setSelectedIds([])
+      closeLogDetails()
       console.error('获取会话详情失败:', e)
       message.error('获取会话详情失败')
     } finally {
-      setLoading(false)
+      if (!signal.aborted) setLoading(false)
     }
-  }, [sessionId])
+  }, [sessionId, startQuery, closeLogDetails])
 
   useEffect(() => {
     // queueMicrotask 延迟到 effect 同步阶段之后执行，避免在 effect 体内同步 setState
@@ -366,24 +380,8 @@ const SessionDetail = ({ sessionId }: Props) => {
     window.location.hash = '#/sessions'
   }
 
-  const handleViewDetails = async (record: SessionLog) => {
-    setCurrentLog(record as LogDetail)
-    setModalVisible(true)
-    try {
-      const res = await apiFetch(`/api/logs/${record.id}`)
-      const json = await res.json()
-      if (json.success) {
-        setCurrentLog(json.data as LogDetail)
-      } else {
-        message.error(json.message || '获取日志详情失败')
-      }
-    } catch (e) {
-      console.error('获取日志详情失败:', e)
-      message.error('获取日志详情失败')
-    }
-  }
-
   const handleDeleteLog = useCallback(async (record: LogDetail | SessionLog) => {
+    if (!canDelete || loading) return
     try {
       const res = await apiFetch(`/api/logs/${record.id}`, { method: 'DELETE' })
       const json = await res.json()
@@ -392,10 +390,8 @@ const SessionDetail = ({ sessionId }: Props) => {
         return
       }
       message.success('已删除日志')
-      if (modalVisible && currentLog?.id === record.id) {
-        setModalVisible(false)
-        setCurrentLog(null)
-      }
+      closeDeletedLogDetails([record.id])
+      setSelectedIds(ids => ids.filter(id => id !== record.id))
       const wasLast = logs.length === 1 && currentPage > 1
       const nextPage = wasLast ? currentPage - 1 : currentPage
       if (wasLast) setCurrentPage(nextPage)
@@ -404,9 +400,10 @@ const SessionDetail = ({ sessionId }: Props) => {
       console.error('删除日志失败:', e)
       message.error('删除日志失败')
     }
-  }, [modalVisible, currentLog, logs.length, currentPage, fetchDetail])
+  }, [closeDeletedLogDetails, logs.length, currentPage, fetchDetail, canDelete, loading])
 
   const handleDeleteSession = async () => {
+    if (!canDelete || loading || meta?.session_id !== sessionId) return
     try {
       const res = await apiFetch(
         `/api/sessions/${encodeURIComponent(sessionId)}`,
@@ -445,32 +442,37 @@ const SessionDetail = ({ sessionId }: Props) => {
 
   const handleOpenCompare = useCallback(async () => {
     if (selectedIds.length !== 2) return
+    const signal = startCompare()
     setCompareLoading(true)
     setCompareModalVisible(true)
     try {
       const [aRes, bRes] = await Promise.all([
-        apiFetch(`/api/logs/${selectedIds[0]}`),
-        apiFetch(`/api/logs/${selectedIds[1]}`),
+        apiFetch(`/api/logs/${selectedIds[0]}`, { signal }),
+        apiFetch(`/api/logs/${selectedIds[1]}`, { signal }),
       ])
       const [aJson, bJson] = await Promise.all([aRes.json(), bRes.json()])
+      if (signal.aborted) return
       const a = aJson.success ? (aJson.data as LogDetail) : null
       const b = bJson.success ? (bJson.data as LogDetail) : null
-      if (!a || !b) {
+      if (!a || !b || a.id !== selectedIds[0] || b.id !== selectedIds[1]) {
         message.error('加载对比数据失败，所选日志可能已被删除')
         setCompareModalVisible(false)
         return
       }
       setCompareData({ [selectedIds[0]]: a, [selectedIds[1]]: b })
     } catch (e) {
+      if (signal.aborted) return
       console.error('加载对比数据失败:', e)
       message.error('加载对比数据失败')
       setCompareModalVisible(false)
     } finally {
-      setCompareLoading(false)
+      if (!signal.aborted) setCompareLoading(false)
     }
-  }, [selectedIds])
+  }, [selectedIds, startCompare])
 
   const handleCloseCompare = () => {
+    cancelCompare()
+    setCompareLoading(false)
     setCompareModalVisible(false)
     setCompareData({})
   }
@@ -562,7 +564,7 @@ const SessionDetail = ({ sessionId }: Props) => {
         ),
       },
     ],
-    [selectedIds, handleToggleSelect],
+    [selectedIds, handleToggleSelect, handleViewDetails],
   )
 
   if (notFound) {
@@ -588,7 +590,7 @@ const SessionDetail = ({ sessionId }: Props) => {
         <Button icon={<ReloadOutlined />} onClick={handleRefresh} loading={loading}>
           刷新
         </Button>
-        {meta && (
+        {meta && canDelete && !loading && (
           <Popconfirm
             title={
               <span>
@@ -708,10 +710,10 @@ const SessionDetail = ({ sessionId }: Props) => {
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', paddingRight: 32 }}>
             <span>{`日志详情 - ID: ${currentLog?.id ?? ''}`}</span>
             <Space>
-              <Button size="small" onClick={() => setHeadersModalVisible(true)}>
+              <Button size="small" disabled={detailStatus !== 'ready'} onClick={() => setHeadersModalVisible(true)}>
                 查看请求头
               </Button>
-              {currentLog && (
+              {currentLog && canDelete && !loading && detailStatus === 'ready' && (
                 <Popconfirm
                   title={`确定删除日志 #${currentLog.id} 吗？此操作不可恢复。`}
                   okText="删除"
@@ -726,7 +728,8 @@ const SessionDetail = ({ sessionId }: Props) => {
           </div>
         }
         open={modalVisible}
-        onCancel={() => setModalVisible(false)}
+        destroyOnHidden
+        onCancel={closeLogDetails}
         footer={null}
         width="min(96vw, 1720px)"
         style={{ top: 12 }}
@@ -784,32 +787,11 @@ const SessionDetail = ({ sessionId }: Props) => {
               </div>
             )}
 
-            <div
-              style={{
-                display: 'flex',
-                gap: 16,
-                alignItems: 'stretch',
-                flexWrap: 'wrap',
-              }}
-            >
-              <JsonViewer
-                title="Request Data"
-                value={currentLog.request_data}
-                height="70vh"
-                style={{ flex: '1 1 360px', minWidth: 320 }}
-              />
-              <JsonViewer
-                title="Response Data"
-                value={currentLog.response_data}
-                height="70vh"
-                style={{ flex: '1 1 360px', minWidth: 320 }}
-              />
-              <ConversationPreview
-                requestData={currentLog.request_data}
-                responseData={currentLog.response_data}
-                protocol={currentLog.protocol}
-              />
-            </div>
+            <LogDetailPayload
+              log={currentLog}
+              status={detailStatus}
+              onRetry={() => handleViewDetails(currentLog)}
+            />
           </div>
         )}
       </Modal>
@@ -817,6 +799,7 @@ const SessionDetail = ({ sessionId }: Props) => {
       <Modal
         title={`请求头 - 日志 ID: ${currentLog?.id ?? ''}`}
         open={headersModalVisible}
+        destroyOnHidden
         onCancel={() => setHeadersModalVisible(false)}
         footer={null}
         width="min(72vw, 1100px)"

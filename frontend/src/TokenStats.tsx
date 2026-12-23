@@ -1,8 +1,7 @@
-import { useEffect, useState } from 'react'
-import { Alert, Button, Card, Col, DatePicker, Row, Statistic, Table, Typography, theme } from 'antd'
+import { lazy, Suspense, useEffect, useState } from 'react'
+import { Alert, Button, Card, Col, DatePicker, Row, Spin, Statistic, Table, Typography, theme } from 'antd'
 import type { TableColumnsType } from 'antd'
 import { ReloadOutlined } from '@ant-design/icons'
-import { Column, Pie } from '@ant-design/plots'
 import dayjs from 'dayjs'
 import type { Dayjs } from 'dayjs'
 import { apiFetch } from './api'
@@ -10,6 +9,9 @@ import KeyUsageTable, { type KeyStat } from './KeyUsageTable'
 
 const { RangePicker } = DatePicker
 const { Title } = Typography
+const Column = lazy(() => import('./statsCharts').then(({ Column }) => ({ default: Column })))
+const Pie = lazy(() => import('./statsCharts').then(({ Pie }) => ({ default: Pie })))
+const chartLoading = <Spin style={{ display: 'grid', placeItems: 'center', height: 400 }} />
 
 type DailyStat = {
   date: string
@@ -237,6 +239,7 @@ const TokenStats = () => {
     .filter(h => h.request_count > 0)
     .sort((a, b) => b.hour - a.hour)
 
+  const modelTotal = modelData.reduce((s, m) => s + m.total_tokens, 0)
   const pieConfig = {
     data: modelData,
     angleField: 'total_tokens',
@@ -246,8 +249,7 @@ const TokenStats = () => {
     height: 450,
     label: {
       text: (d: ModelStat) => {
-        const total = modelData.reduce((s: number, m: ModelStat) => s + m.total_tokens, 0)
-        const pct = (d.total_tokens / total) * 100
+        const pct = (d.total_tokens / modelTotal) * 100
         if (pct < 5) return ''
         return `${d.model}\n${pct.toFixed(1)}%`
       },
@@ -333,7 +335,7 @@ const TokenStats = () => {
             >
               {isSingleDay ? (
                 hourlyData.some(h => h.request_count > 0) ? (
-                  <Column {...hourlyConfig} />
+                  <Suspense fallback={chartLoading}><Column {...hourlyConfig} /></Suspense>
                 ) : (
                   <div style={{ height: 400, display: 'flex', justifyContent: 'center', alignItems: 'center', color: token.colorTextQuaternary }}>
                     暂无数据
@@ -341,7 +343,7 @@ const TokenStats = () => {
                 )
               ) : (
                 dailyData.length > 0 ? (
-                  <Column {...config} />
+                  <Suspense fallback={chartLoading}><Column {...config} /></Suspense>
                 ) : (
                   <div style={{ height: 400, display: 'flex', justifyContent: 'center', alignItems: 'center', color: token.colorTextQuaternary }}>
                     暂无数据
@@ -352,8 +354,8 @@ const TokenStats = () => {
           </Col>
           <Col span={12}>
             <Card title="模型消耗占比" loading={loading} style={{ height: '100%', overflow: 'hidden' }}>
-              {modelData.some(m => m.total_tokens > 0) ? (
-                <Pie {...pieConfig} />
+              {modelTotal > 0 ? (
+                <Suspense fallback={chartLoading}><Pie {...pieConfig} /></Suspense>
               ) : (
                 <div style={{ height: 400, display: 'flex', justifyContent: 'center', alignItems: 'center', color: token.colorTextQuaternary }}>
                   暂无数据
