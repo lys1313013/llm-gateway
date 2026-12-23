@@ -15,15 +15,15 @@ type Provider struct {
 	OpenAIBaseURL    *string `json:"openai_base_url,omitempty"`
 	AnthropicBaseURL *string `json:"anthropic_base_url,omitempty"`
 	ResponsesBaseURL *string `json:"responses_base_url,omitempty"`
-	APIKey           *string `json:"api_key,omitempty"`
+	APIKey           *string `json:"-"`
 	Remark           *string `json:"remark,omitempty"`
 	QuotaURL         *string `json:"quota_url,omitempty"`
 	QuotaFormat      *string `json:"quota_format,omitempty"`
 	// OAuth token triple for quota formats whose upstream requires refreshable
 	// credentials (e.g. ChatGPT subscription via Codex OAuth). Plain columns,
 	// same protection level as api_key.
-	QuotaAccessToken  *string `json:"quota_access_token,omitempty"`
-	QuotaRefreshToken *string `json:"quota_refresh_token,omitempty"`
+	QuotaAccessToken  *string `json:"-"`
+	QuotaRefreshToken *string `json:"-"`
 	QuotaAccountID    *string `json:"quota_account_id,omitempty"`
 	OpenAIAdminAPIKey *string `json:"-"`
 	// IsActive gates routing (GetActiveRoutes) and the background quota
@@ -33,6 +33,21 @@ type Provider struct {
 	CreateTime time.Time `json:"create_time"`
 	UpdateTime time.Time `json:"update_time"`
 }
+
+// Provider credentials are write-only in the admin API, including responses
+// from create and update operations.
+func (p Provider) MarshalJSON() ([]byte, error) {
+	type public Provider
+	return json.Marshal(struct {
+		public
+		HasAPIKey            bool `json:"has_api_key"`
+		HasQuotaAccessToken  bool `json:"has_quota_access_token"`
+		HasQuotaRefreshToken bool `json:"has_quota_refresh_token"`
+		HasOpenAIAdminAPIKey bool `json:"has_openai_admin_api_key"`
+	}{public(p), configured(p.APIKey), configured(p.QuotaAccessToken), configured(p.QuotaRefreshToken), configured(p.OpenAIAdminAPIKey)})
+}
+
+func configured(secret *string) bool { return secret != nil && *secret != "" }
 
 type ModelRoute struct {
 	ID           int     `json:"id"`
@@ -54,10 +69,18 @@ type ModelRoute struct {
 	OpenAIBaseURL    *string `json:"openai_base_url,omitempty"`
 	AnthropicBaseURL *string `json:"anthropic_base_url,omitempty"`
 	ResponsesBaseURL *string `json:"responses_base_url,omitempty"`
-	APIKey           *string `json:"api_key,omitempty"`
+	APIKey           *string `json:"-"`
 	ProviderName     *string `json:"provider_name,omitempty"`
 	// Joined field from team
 	TeamName string `json:"team_name,omitempty"`
+}
+
+func (r ModelRoute) MarshalJSON() ([]byte, error) {
+	type public ModelRoute
+	return json.Marshal(struct {
+		public
+		HasAPIKey bool `json:"has_api_key"`
+	}{public(r), configured(r.APIKey)})
 }
 
 type ExposedModel struct {
@@ -100,7 +123,6 @@ type APIKey struct {
 	UserID     int        `json:"user_id"`
 	KeyHash    string     `json:"-"`
 	KeyPrefix  string     `json:"key_prefix"`
-	KeyValue   *string    `json:"key_value,omitempty"`
 	Name       string     `json:"name"`
 	IsActive   bool       `json:"is_active"`
 	CreatedAt  time.Time  `json:"created_at"`
@@ -141,6 +163,10 @@ type APILog struct {
 // ---------------------------------------------------------------------------
 
 type ProxyConfig struct {
+	// RequestModel and RequestStream are parsed together before authorization.
+	// Model is the destination model after the optional route override.
+	RequestModel     string
+	RequestStream    bool
 	TargetURL        string
 	APIKey           string
 	Timeout          int // seconds; -1 = no timeout

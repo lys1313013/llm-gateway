@@ -3,7 +3,6 @@ package db
 import (
 	"context"
 	"fmt"
-	"strconv"
 	"strings"
 	"time"
 
@@ -95,6 +94,35 @@ type LogListFilter struct {
 	EndTime        *time.Time
 }
 
+// Older Responses logs ending in a tool result lack a saved preview. Pick the
+// last user/assistant message with text, preserving block order. COALESCE keeps
+// the large request_data untouched when a stored preview is available.
+const logPreviewSQL = `COALESCE(NULLIF(last_message_preview, ''), CASE WHEN protocol = 'responses' THEN (
+	SELECT CASE WHEN length(txt) > 100 THEN left(txt, 99) || '…' ELSE txt END
+	FROM (
+		SELECT n, btrim(regexp_replace(string_agg(
+			CASE WHEN jsonb_typeof(part) = 'string' THEN part #>> '{}'
+			     WHEN jsonb_typeof(part->'text') = 'string' THEN part->>'text'
+			     WHEN jsonb_typeof(part->'content') = 'string' THEN part->>'content' END,
+			' ' ORDER BY pos), '[[:space:]]+', ' ', 'g')) AS txt
+		FROM jsonb_array_elements(jsonb_path_query_array(request_data,
+			'$.input[*] ? (@.role == "user" || @.role == "assistant").content'))
+			WITH ORDINALITY AS m(content, n)
+		CROSS JOIN LATERAL jsonb_array_elements(jsonb_path_query_array(content, '$[*]'))
+			WITH ORDINALITY AS p(part, pos)
+		GROUP BY n
+	) messages
+	WHERE txt <> ''
+	ORDER BY n DESC LIMIT 1
+) END) AS last_message_preview`
+
+// Filter and paginate before deriving missing previews. Only the short preview
+// crosses the wire, never the full request or response.
+const logPageSQL = `SELECT id, created_at, updated_at, model, provider_id, provider_name,
+	is_stream, status_code, processing_time_ms, prompt_tokens, completion_tokens, total_tokens,
+	target_url, error_message, protocol, usage_data, cache_creation_input_tokens, cache_read_input_tokens,
+	session_id, user_id, ` + logPreviewSQL + ` FROM (SELECT * FROM api_logs WHERE `
+
 func GetLogs(ctx context.Context, f LogListFilter) ([]models.APILog, error) {
 	limit := f.Limit
 	if limit <= 0 {
@@ -108,23 +136,9 @@ func GetLogs(ctx context.Context, f LogListFilter) ([]models.APILog, error) {
 		offset = 0
 	}
 
-	// List query omits request_data / response_data / request_headers /
-	// response_headers — those JSONB columns are large, and the detail
-	// endpoint (/api/logs/:id) returns them on demand. Mirrors the perf
-	// optimization originally added in bf8576c for the Python backend.
-	q := `SELECT id, created_at, updated_at, model, provider_id, provider_name,
-	             is_stream, status_code,
-	             processing_time_ms, prompt_tokens, completion_tokens, total_tokens,
-	             target_url,
-	             error_message, protocol,
-	             usage_data, cache_creation_input_tokens, cache_read_input_tokens,
-	             session_id,
-	             user_id,
-	             last_message_preview
-	      FROM api_logs WHERE 1=1`
 	where, args := logFilterSQL(f)
-	q += where
-	q += fmt.Sprintf(" ORDER BY id DESC LIMIT $%d OFFSET $%d", len(args)+1, len(args)+2)
+	q := logPageSQL + "1=1" + where
+	q += fmt.Sprintf(" ORDER BY id DESC LIMIT $%d OFFSET $%d) page ORDER BY id DESC", len(args)+1, len(args)+2)
 	args = append(args, limit, offset)
 
 	rows, err := mustHavePool().Query(ctx, q, args...)
@@ -145,7 +159,7 @@ func GetLogByID(ctx context.Context, id int, scope LogScope) (*models.APILog, er
 	             usage_data, cache_creation_input_tokens, cache_read_input_tokens,
 	             session_id,
 	             user_id,
-	             last_message_preview
+	             `+logPreviewSQL+`
 	         FROM api_logs WHERE id = $1`, []any{id})
 	row := mustHavePool().QueryRow(ctx, q, args...)
 	l, err := scanLog(row)
@@ -250,20 +264,20 @@ type TodayStats struct {
 }
 
 func GetTodayStats(ctx context.Context, scope LogScope) (*TodayStats, error) {
-	// "Today" is computed in the configured DB timezone, matching the
-	// Python backend (default Asia/Shanghai).
-	tz := config.Get().DBTimezone
-	q := fmt.Sprintf(`
+	// Compute both midnights in the configured time zone, independent of the
+	// Postgres session zone. Keep created_at bare for the range index.
+	q, args := scope.appendSQL(`
+		WITH local_day AS (SELECT (CURRENT_TIMESTAMP AT TIME ZONE $1)::date AS today)
 		SELECT
 			COUNT(*),
-			COUNT(*) FILTER (WHERE status_code BETWEEN 200 AND 299),
-			COUNT(*) FILTER (WHERE status_code IS NULL OR status_code < 200 OR status_code >= 300),
+			COUNT(*) FILTER (WHERE status_code BETWEEN 200 AND 299 AND COALESCE(error_message, '') = ''),
+			COUNT(*) FILTER (WHERE status_code IS NULL OR status_code NOT BETWEEN 200 AND 299 OR COALESCE(error_message, '') <> ''),
 			COALESCE(SUM(prompt_tokens), 0),
 			COALESCE(SUM(completion_tokens), 0),
 			COALESCE(SUM(total_tokens), 0)
-		FROM api_logs
-		WHERE DATE(created_at AT TIME ZONE '%s') = CURRENT_DATE`, tz)
-	q, args := scope.appendSQL(q, nil)
+		FROM api_logs CROSS JOIN local_day
+		WHERE created_at >= (today::timestamp AT TIME ZONE $1)
+		  AND created_at < ((today + 1)::timestamp AT TIME ZONE $1)`, []any{config.Get().DBTimezone})
 	row := mustHavePool().QueryRow(ctx, q, args...)
 	var s TodayStats
 	if err := row.Scan(&s.TotalRequests, &s.SuccessRequests, &s.ErrorRequests,
@@ -362,15 +376,11 @@ func scanLogs(rows interface {
 	return out, nil
 }
 
-// avoid "imported and not used" if a build tag strips callers
-var _ = time.Now
-
 // ---------------------------------------------------------------------------
 // Sessions — 按 session_id（由配置请求头解析）对 api_logs 进行聚合
 // ---------------------------------------------------------------------------
 
-// SessionSummary is one row in the session list. Models and StatusSummary
-// are populated separately by the handler so the list query stays simple.
+// SessionSummary describes the visible logs for a single session.
 type SessionSummary struct {
 	SessionID        string         `json:"session_id"`
 	RequestCount     int            `json:"request_count"`
@@ -384,21 +394,7 @@ type SessionSummary struct {
 	ProtocolSummary  map[string]int `json:"protocol_summary,omitempty"`
 }
 
-// SessionMeta is the header card data for the session detail page. It
-// reuses the aggregate fields from SessionSummary and exposes them
-// without the per-session list-view extras.
-type SessionMeta struct {
-	SessionID        string         `json:"session_id"`
-	RequestCount     int            `json:"request_count"`
-	PromptTokens     int            `json:"prompt_tokens"`
-	CompletionTokens int            `json:"completion_tokens"`
-	TotalTokens      int            `json:"total_tokens"`
-	FirstAt          *time.Time     `json:"first_at,omitempty"`
-	LastAt           *time.Time     `json:"last_at,omitempty"`
-	Models           []string       `json:"models,omitempty"`
-	StatusSummary    map[string]int `json:"status_summary,omitempty"`
-	ProtocolSummary  map[string]int `json:"protocol_summary,omitempty"`
-}
+type SessionMeta = SessionSummary
 
 type SessionsListFilter struct {
 	Query  string // optional ILIKE match on session_id
@@ -408,31 +404,47 @@ type SessionsListFilter struct {
 }
 
 func GetSessions(ctx context.Context, f SessionsListFilter) ([]SessionSummary, error) {
-	limit := f.Limit
+	q, args := sessionListSQL(sessionBaseSQL, f.Query, f.Scope)
+	return sessionSummaries(ctx, q, args, f.Limit, f.Offset)
+}
+
+const sessionBaseSQL = `WITH scoped AS NOT MATERIALIZED (
+	SELECT session_id, created_at, prompt_tokens, completion_tokens, total_tokens,
+	       model, status_code, protocol
+	FROM api_logs WHERE session_id IS NOT NULL`
+
+// Page first, then aggregate all three distributions only for sessions on
+// that page. Both reads use the same scoped relation and statement snapshot.
+func sessionSummaries(ctx context.Context, q string, args []any, limit, offset int) ([]SessionSummary, error) {
 	if limit <= 0 {
 		limit = 20
 	}
-	if limit > 500 {
-		limit = 500
-	}
-	offset := f.Offset
-	if offset < 0 {
-		offset = 0
-	}
-
-	q := `SELECT session_id,
-	             COUNT(*) AS request_count,
-	             COALESCE(SUM(prompt_tokens), 0),
-	             COALESCE(SUM(completion_tokens), 0),
-	             COALESCE(SUM(total_tokens), 0),
-	             MIN(created_at) AS first_at,
-	             MAX(created_at) AS last_at
-	      FROM api_logs
-	      WHERE session_id IS NOT NULL`
-	q, args := sessionListSQL(q, f.Query, f.Scope)
-	q += fmt.Sprintf(" GROUP BY session_id ORDER BY MAX(created_at) DESC LIMIT $%d OFFSET $%d", len(args)+1, len(args)+2)
-	args = append(args, limit, offset)
-
+	q += fmt.Sprintf(`
+	), page AS (
+		SELECT session_id, COUNT(*) AS request_count,
+		       COALESCE(SUM(prompt_tokens), 0) AS prompt,
+		       COALESCE(SUM(completion_tokens), 0) AS completion,
+		       COALESCE(SUM(total_tokens), 0) AS total,
+		       MIN(created_at) AS first_at, MAX(created_at) AS last_at
+		FROM scoped
+		GROUP BY session_id ORDER BY last_at DESC, session_id
+		LIMIT $%d OFFSET $%d
+	), counts AS (
+		SELECT session_id, model, status_code, protocol, COUNT(*) AS n
+		FROM scoped JOIN page USING (session_id)
+		GROUP BY session_id, GROUPING SETS ((model), (status_code), (protocol))
+	), distributions AS (
+		SELECT session_id,
+		       (array_agg(model ORDER BY n DESC, model) FILTER (WHERE model IS NOT NULL))[1:100] AS models,
+		       jsonb_object_agg(status_code, n) FILTER (WHERE status_code IS NOT NULL) AS statuses,
+		       jsonb_object_agg(protocol, n) FILTER (WHERE protocol IS NOT NULL) AS protocols
+		FROM counts GROUP BY session_id
+	)
+	SELECT session_id, request_count, prompt, completion, total, first_at, last_at,
+	       models, statuses, protocols
+	FROM page JOIN distributions USING (session_id)
+	ORDER BY last_at DESC, session_id`, len(args)+1, len(args)+2)
+	args = append(args, min(limit, 500), max(offset, 0))
 	rows, err := mustHavePool().Query(ctx, q, args...)
 	if err != nil {
 		return nil, err
@@ -441,11 +453,8 @@ func GetSessions(ctx context.Context, f SessionsListFilter) ([]SessionSummary, e
 	out := make([]SessionSummary, 0)
 	for rows.Next() {
 		var s SessionSummary
-		if err := rows.Scan(
-			&s.SessionID, &s.RequestCount,
-			&s.PromptTokens, &s.CompletionTokens, &s.TotalTokens,
-			&s.FirstAt, &s.LastAt,
-		); err != nil {
+		if err := rows.Scan(&s.SessionID, &s.RequestCount, &s.PromptTokens, &s.CompletionTokens,
+			&s.TotalTokens, &s.FirstAt, &s.LastAt, &s.Models, &s.StatusSummary, &s.ProtocolSummary); err != nil {
 			return nil, err
 		}
 		out = append(out, s)
@@ -484,19 +493,8 @@ func GetLogsBySession(ctx context.Context, sessionID string, limit, offset int, 
 	if offset < 0 {
 		offset = 0
 	}
-	q, args := scope.appendSQL(`
-		SELECT id, created_at, updated_at, model, provider_id, provider_name,
-		       is_stream, status_code,
-		       processing_time_ms, prompt_tokens, completion_tokens, total_tokens,
-		       target_url,
-		       error_message, protocol,
-		       usage_data, cache_creation_input_tokens, cache_read_input_tokens,
-		       session_id,
-		       user_id,
-		       last_message_preview
-		FROM api_logs
-		WHERE session_id = $1`, []any{sessionID})
-	q += fmt.Sprintf(" ORDER BY id ASC LIMIT $%d OFFSET $%d", len(args)+1, len(args)+2)
+	q, args := scope.appendSQL(logPageSQL+"session_id = $1", []any{sessionID})
+	q += fmt.Sprintf(" ORDER BY id ASC LIMIT $%d OFFSET $%d) page ORDER BY id ASC", len(args)+1, len(args)+2)
 	args = append(args, limit, offset)
 	rows, err := mustHavePool().Query(ctx, q, args...)
 	if err != nil {
@@ -506,93 +504,11 @@ func GetLogsBySession(ctx context.Context, sessionID string, limit, offset int, 
 	return scanLogs(rows)
 }
 
-func GetLogCountBySession(ctx context.Context, sessionID string, scope LogScope) (int, error) {
-	var n int
-	q, args := scope.appendSQL(`SELECT COUNT(*) FROM api_logs WHERE session_id = $1`, []any{sessionID})
-	err := mustHavePool().QueryRow(ctx, q, args...).Scan(&n)
-	return n, err
-}
-
 func GetSessionMeta(ctx context.Context, sessionID string, scope LogScope) (*SessionMeta, error) {
-	q, args := scope.appendSQL(`
-		SELECT COUNT(*),
-		       COALESCE(SUM(prompt_tokens), 0),
-		       COALESCE(SUM(completion_tokens), 0),
-		       COALESCE(SUM(total_tokens), 0),
-		       MIN(created_at), MAX(created_at)
-		FROM api_logs WHERE session_id = $1`, []any{sessionID})
-	row := mustHavePool().QueryRow(ctx, q, args...)
-	m := SessionMeta{SessionID: sessionID}
-	if err := row.Scan(
-		&m.RequestCount,
-		&m.PromptTokens, &m.CompletionTokens, &m.TotalTokens,
-		&m.FirstAt, &m.LastAt,
-	); err != nil {
+	q, args := scope.appendSQL(sessionBaseSQL+" AND session_id = $1", []any{sessionID})
+	sessions, err := sessionSummaries(ctx, q, args, 1, 0)
+	if err != nil || len(sessions) == 0 {
 		return nil, err
 	}
-	if m.RequestCount == 0 {
-		return nil, nil
-	}
-	return &m, nil
-}
-
-// GetDistinctSessionModels returns the unique, non-NULL model names for a
-// session, ordered by frequency. Capped at 100 to keep the UI list
-// manageable.
-func GetDistinctSessionModels(ctx context.Context, sessionID string, scope LogScope) ([]string, error) {
-	q, args := scope.appendSQL(`SELECT model FROM api_logs WHERE session_id = $1 AND model IS NOT NULL`, []any{sessionID})
-	q += ` GROUP BY model ORDER BY COUNT(*) DESC, model ASC LIMIT 100`
-	rows, err := mustHavePool().Query(ctx, q, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []string
-	for rows.Next() {
-		var m string
-		if err := rows.Scan(&m); err != nil {
-			return nil, err
-		}
-		out = append(out, m)
-	}
-	return out, rows.Err()
-}
-
-func GetSessionStatusSummary(ctx context.Context, sessionID string, scope LogScope) (map[string]int, error) {
-	q, args := scope.appendSQL(`SELECT status_code, COUNT(*) FROM api_logs WHERE session_id = $1 AND status_code IS NOT NULL`, []any{sessionID})
-	q += ` GROUP BY status_code ORDER BY status_code ASC`
-	rows, err := mustHavePool().Query(ctx, q, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := map[string]int{}
-	for rows.Next() {
-		var code, count int
-		if err := rows.Scan(&code, &count); err != nil {
-			return nil, err
-		}
-		out[strconv.Itoa(code)] = count
-	}
-	return out, rows.Err()
-}
-
-func GetSessionProtocolSummary(ctx context.Context, sessionID string, scope LogScope) (map[string]int, error) {
-	q, args := scope.appendSQL(`SELECT protocol, COUNT(*) FROM api_logs WHERE session_id = $1 AND protocol IS NOT NULL`, []any{sessionID})
-	q += ` GROUP BY protocol ORDER BY protocol ASC`
-	rows, err := mustHavePool().Query(ctx, q, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := map[string]int{}
-	for rows.Next() {
-		var proto string
-		var count int
-		if err := rows.Scan(&proto, &count); err != nil {
-			return nil, err
-		}
-		out[proto] = count
-	}
-	return out, rows.Err()
+	return &sessions[0], nil
 }

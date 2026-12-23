@@ -7,6 +7,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -38,13 +40,13 @@ func main() {
 	bootStart := time.Now()
 
 	// 子命令分发：只在 os.Args[1] 不以 '-' 开头时发生。这个判断位置是关键 ——
-	// -version 必须在 config.Load() 和任何 DB 动作之前返回，compose 的
-	// healthcheck 就是 `["CMD", "/app/gateway", "-version"]`。
+	// -version 必须在 config.Load() 和任何 DB 动作之前返回。
 	if len(os.Args) > 1 && !strings.HasPrefix(os.Args[1], "-") {
 		os.Exit(runSubcommand(os.Args[1], os.Args[2:]))
 	}
 
 	versionFlag := flag.Bool("version", false, "print version and exit")
+	healthFlag := flag.Bool("healthcheck", false, "check the running HTTP server and database, then exit")
 	flag.Parse()
 	if *versionFlag {
 		fmt.Println("llm-gateway-backend", version)
@@ -52,6 +54,13 @@ func main() {
 	}
 
 	cfg := config.Load()
+	if *healthFlag {
+		if err := checkHealth(cfg.HTTPPort); err != nil {
+			fmt.Fprintln(os.Stderr, "gateway is not ready:", err)
+			os.Exit(1)
+		}
+		return
+	}
 	setupLogger(cfg)
 	if err := cfg.ValidateJWT(); err != nil {
 		slog.Error("invalid authentication configuration", "err", err)
@@ -73,15 +82,15 @@ func main() {
 	}
 	defer db.Close()
 
-	// Quota fetcher + background refresher
-	quotaFetcher := quota.NewFetcher()
-	quota.InitGlobal(quotaFetcher)
-	go quotaFetcher.RunRefresher(ctx, 5*time.Minute)
-
-	// Bootstrap: create default admin if no users exist
+	// Never expose registration on an uninitialized database.
 	if err := bootstrapRoot(ctx); err != nil {
 		slog.Error("bootstrap admin", "err", err)
+		db.Close()
+		os.Exit(1)
 	}
+
+	quotaFetcher := quota.NewFetcher()
+	quota.InitGlobal(quotaFetcher)
 
 	// Router
 	gin.SetMode(gin.ReleaseMode)
@@ -114,6 +123,8 @@ func main() {
 		"port", cfg.HTTPPort,
 		"startup_ms", time.Since(bootStart).Milliseconds())
 
+	var background sync.WaitGroup
+	background.Go(func() { quotaFetcher.RunRefresher(ctx, 5*time.Minute) })
 	go func() {
 		if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
 			slog.Error("serve", "err", err)
@@ -130,11 +141,18 @@ func main() {
 	case <-ctx.Done():
 	}
 
+	signal.Stop(sig)
+	cancel()
 	shutdownCtx, sc := context.WithTimeout(context.Background(), 15*time.Second)
 	defer sc()
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		slog.Error("shutdown", "err", err)
+		_ = srv.Close()
+		// In-flight handlers can still be unwinding; let process exit release
+		// the database instead of racing them by resetting the global pool.
+		os.Exit(1)
 	}
+	background.Wait()
 	slog.Info("server stopped")
 }
 
@@ -187,7 +205,9 @@ func runSubcommand(cmd string, args []string) int {
 	default:
 		fmt.Fprintf(os.Stderr,
 			"未知子命令 %q\n\n用法:\n"+
-				"  gateway [-version]          启动服务\n"+
+				"  gateway                     启动服务\n"+
+				"  gateway -version            显示版本\n"+
+				"  gateway -healthcheck        检查运行中的服务和数据库\n"+
 				"  gateway migrate [-status]   执行迁移 / 只读查看版本状态\n", cmd)
 		return 2
 	}
@@ -242,10 +262,7 @@ func derefStr(p *string) any {
 }
 
 func registerRoutes(r *gin.Engine) {
-	// Health
-	r.GET("/api/healthz", func(c *gin.Context) {
-		c.JSON(http.StatusOK, gin.H{"status": "ok"})
-	})
+	r.GET("/api/healthz", readiness(db.Pool.Ping))
 
 	// /v1/* — public API key auth
 	r.GET("/v1/models", handlers.ListModels)
@@ -330,29 +347,62 @@ func registerRoutes(r *gin.Engine) {
 	r.POST("/api/provider/test/connect", handlers.ProviderConnect)
 }
 
-// bootstrapRoot creates a root user if no users exist. Mirrors the Python
-// backend's behaviour in app.py.
-//
-// 「role=0/NULL 的存量用户升级为 root」原本也在这里、每次启动都跑，现已并进
-// 迁移 v1 的一次性清理（见 db.cleanupStmts）。role 列由 backfill 保证
-// NOT NULL DEFAULT 3、CreateUser 显式传 role，所以 v1 之后不会再出现 0/NULL。
-func bootstrapRoot(ctx context.Context) error {
-	n, err := db.GetUserCount(ctx)
+func readiness(ping func(context.Context) error) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
+		defer cancel()
+		c.Header("Cache-Control", "no-store")
+		if err := ping(ctx); err != nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "unavailable"})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"status": "ok"})
+	}
+}
+
+func checkHealth(port int) error {
+	client := http.Client{
+		Timeout:       3 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	resp, err := client.Get("http://127.0.0.1:" + strconv.Itoa(port) + "/api/healthz")
 	if err != nil {
 		return err
 	}
-	if n > 0 {
-		return nil
+	defer resp.Body.Close()
+	var result struct {
+		Status string `json:"status"`
 	}
+	if resp.StatusCode != http.StatusOK || json.NewDecoder(resp.Body).Decode(&result) != nil || result.Status != "ok" {
+		return fmt.Errorf("unexpected readiness response (HTTP %d)", resp.StatusCode)
+	}
+	return nil
+}
 
-	hash, err := auth.HashPassword("llm_gateway")
+func bootstrapRoot(ctx context.Context) error {
+	n, err := db.GetUserCount(ctx)
+	if err != nil || n > 0 {
+		return err
+	}
+	password := os.Getenv("BOOTSTRAP_ROOT_PASSWORD")
+	if err := validateBootstrapPassword(password); err != nil {
+		return err
+	}
+	hash, err := auth.HashPassword(password)
 	if err != nil {
 		return err
 	}
 	if _, err := db.CreateUser(ctx, "root", hash, 1); err != nil {
 		return err
 	}
-	slog.Info("Default root user created (username: root, password: llm_gateway)")
+	slog.Info("initial root account created")
+	return nil
+}
+
+func validateBootstrapPassword(password string) error {
+	if len(password) < 12 || strings.TrimSpace(password) != password {
+		return errors.New("empty database requires BOOTSTRAP_ROOT_PASSWORD with at least 12 bytes and no surrounding whitespace")
+	}
 	return nil
 }
 

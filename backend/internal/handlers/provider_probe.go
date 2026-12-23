@@ -12,6 +12,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/lys1313013/llm-gateway/backend/internal/db"
 	"github.com/lys1313013/llm-gateway/backend/internal/middleware"
 	"github.com/lys1313013/llm-gateway/backend/internal/models"
 )
@@ -35,20 +36,27 @@ import (
 // frontend sends the same shape the form holds, so the test works on
 // unsaved configurations.
 type TestProviderInput struct {
+	ProviderID       int     `json:"provider_id"`
 	OpenAIBaseURL    *string `json:"openai_base_url"`
 	AnthropicBaseURL *string `json:"anthropic_base_url"`
 	ResponsesBaseURL *string `json:"responses_base_url"`
 	APIKey           *string `json:"api_key"`
 }
 
+func (in TestProviderInput) matchesProvider(p models.Provider) bool {
+	return strDeref(in.OpenAIBaseURL) == strDeref(p.OpenAIBaseURL) &&
+		strDeref(in.AnthropicBaseURL) == strDeref(p.AnthropicBaseURL) &&
+		strDeref(in.ResponsesBaseURL) == strDeref(p.ResponsesBaseURL)
+}
+
 // ProtocolTestResult is the per-protocol outcome returned to the UI.
 type ProtocolTestResult struct {
-	OK       bool   `json:"ok"`
-	Model    string `json:"model,omitempty"`
-	LatencyMs int64 `json:"latency_ms"`
-	Status   int    `json:"status,omitempty"`
-	Response string `json:"response,omitempty"`
-	Error    string `json:"error,omitempty"`
+	OK        bool   `json:"ok"`
+	Model     string `json:"model,omitempty"`
+	LatencyMs int64  `json:"latency_ms"`
+	Status    int    `json:"status,omitempty"`
+	Response  string `json:"response,omitempty"`
+	Error     string `json:"error,omitempty"`
 }
 
 // defaultAnthropicModel is a best-effort guess for Anthropic-compatible
@@ -72,8 +80,7 @@ var defaultResponsesModels = []string{
 }
 
 // ProviderConnect runs the end-to-end test and returns one result per
-// configured protocol. If both URLs are set, both are tested in parallel
-// and both are returned.
+// configured protocol. Saved credentials can only be used on saved URLs.
 func ProviderConnect(c *gin.Context) {
 	middleware.RequireAdmin(c)
 	if c.IsAborted() {
@@ -83,7 +90,24 @@ func ProviderConnect(c *gin.Context) {
 	if !bindJSON(c, &in) {
 		return
 	}
-	if in.APIKey == nil || *in.APIKey == "" {
+	useStored := in.ProviderID > 0 && strDeref(in.APIKey) == ""
+	if useStored {
+		p, err := db.GetProvider(c.Request.Context(), in.ProviderID)
+		if err != nil {
+			serverError(c, fmt.Errorf("load provider for connection test"))
+			return
+		}
+		if p == nil {
+			notFound(c, "provider not found")
+			return
+		}
+		if !in.matchesProvider(*p) {
+			c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "接口地址已变更，请重新填写 API Key 后测试"})
+			return
+		}
+		in.APIKey = p.APIKey
+	}
+	if strDeref(in.APIKey) == "" {
 		c.JSON(http.StatusBadRequest, gin.H{
 			"success": false,
 			"message": "api_key is required",
@@ -102,10 +126,6 @@ func ProviderConnect(c *gin.Context) {
 		return
 	}
 
-	type slot struct {
-		name   string
-		result ProtocolTestResult
-	}
 	results := make(map[string]ProtocolTestResult)
 
 	// Run sequentially to keep the handler simple — these are quick calls.
@@ -119,6 +139,17 @@ func ProviderConnect(c *gin.Context) {
 		results["responses"] = runResponsesTest(c.Request.Context(), *in.ResponsesBaseURL, *in.APIKey)
 	}
 
+	// Some upstreams echo credentials in diagnostics. Saved keys are
+	// write-only, so never forward upstream text in this mode.
+	if useStored {
+		for protocol, result := range results {
+			result.Response, result.Model = "", ""
+			if !result.OK {
+				result.Error = "测试失败，请检查接口地址和已保存的 API Key"
+			}
+			results[protocol] = result
+		}
+	}
 	ok(c, gin.H{"results": results})
 }
 
@@ -197,14 +228,17 @@ func fetchOpenAIModels(ctx context.Context, base, apiKey string) ([]string, erro
 	}
 	req.Header.Set("Authorization", "Bearer "+apiKey)
 
-	client := &http.Client{Timeout: 30 * time.Second}
+	client := probeClient(30 * time.Second)
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
 
-	body, _ := io.ReadAll(resp.Body)
+	body, err := readProbeBody(resp.Body)
+	if err != nil {
+		return nil, err
+	}
 	if resp.StatusCode != http.StatusOK {
 		snippet := string(body)
 		if len(snippet) > 300 {
@@ -484,12 +518,27 @@ func extractUpstreamError(body []byte, status int) string {
 	return fmt.Sprintf("HTTP %d: %s", status, snippet)
 }
 
+func probeClient(timeout time.Duration) *http.Client {
+	return &http.Client{Timeout: timeout, CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+}
+
+func readProbeBody(r io.Reader) ([]byte, error) {
+	const limit = 4 << 20
+	body, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if len(body) > limit {
+		return nil, fmt.Errorf("测试响应超过 4 MiB")
+	}
+	return body, err
+}
+
 func forwardTestRequest(ctx context.Context, body []byte, cfg models.ProxyConfig) (int, []byte, error) {
 	timeout := 60 * time.Second
 	if cfg.Timeout > 0 {
 		timeout = time.Duration(cfg.Timeout) * time.Second
 	}
-	client := &http.Client{Timeout: timeout}
+	client := probeClient(timeout)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.TargetURL, strings.NewReader(string(body)))
 	if err != nil {
 		return 0, nil, err
@@ -501,14 +550,13 @@ func forwardTestRequest(ctx context.Context, body []byte, cfg models.ProxyConfig
 		req.Header.Set("x-api-key", cfg.APIKey)
 		req.Header.Set("anthropic-version", cfg.AnthropicVersion)
 	}
-	slog.Info("provider test: forwarding",
-		"url", cfg.TargetURL, "model", cfg.Model, "protocol", cfg.Protocol)
+	slog.Info("provider test: forwarding", "protocol", cfg.Protocol)
 
 	resp, err := client.Do(req)
 	if err != nil {
 		return http.StatusBadGateway, nil, err
 	}
 	defer resp.Body.Close()
-	respBody, _ := io.ReadAll(resp.Body)
-	return resp.StatusCode, respBody, nil
+	respBody, err := readProbeBody(resp.Body)
+	return resp.StatusCode, respBody, err
 }

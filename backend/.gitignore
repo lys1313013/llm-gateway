@@ -5,7 +5,7 @@ dist/
 *.test
 *.out
 tmp/
-gateway
+/gateway
 
 # Local config
 .env

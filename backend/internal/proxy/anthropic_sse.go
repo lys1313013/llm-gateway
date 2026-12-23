@@ -1,65 +1,9 @@
 package proxy
 
 import (
-	"bufio"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"strings"
 )
-
-// parseAnthropicEvents accepts SSE fields with or without the optional space
-// after the colon. Event names are retained even for providers whose JSON does
-// not include Anthropic's type field (for example DashScope's error events).
-func parseAnthropicEvents(raw []byte) ([]map[string]any, error) {
-	var events []map[string]any
-	var parseErr error
-	var event string
-	var data []string
-	dispatch := func() {
-		defer func() { event, data = "", nil }()
-		if len(data) == 0 {
-			return
-		}
-		payload := strings.Join(data, "\n")
-		if payload == "[DONE]" {
-			return
-		}
-		var value map[string]any
-		if err := json.Unmarshal([]byte(payload), &value); err != nil || value == nil {
-			if parseErr == nil {
-				parseErr = fmt.Errorf("invalid JSON in SSE event %q", event)
-			}
-			return
-		}
-		if event == "error" || value["type"] == nil {
-			value["type"] = event
-		}
-		events = append(events, value)
-	}
-	scanner := bufio.NewScanner(strings.NewReader(string(raw)))
-	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
-	for scanner.Scan() {
-		line := scanner.Text()
-		if line == "" {
-			dispatch()
-			continue
-		}
-		field, value, _ := strings.Cut(line, ":")
-		value = strings.TrimPrefix(value, " ")
-		switch field {
-		case "event":
-			event = value
-		case "data":
-			data = append(data, value)
-		}
-	}
-	dispatch()
-	if err := scanner.Err(); err != nil {
-		parseErr = errors.Join(parseErr, fmt.Errorf("read SSE: %w", err))
-	}
-	return events, parseErr
-}
 
 // normalizeAnthropicError preserves provider diagnostics while giving clients
 // a standard Anthropic error envelope. Do not silently remove request options
@@ -116,13 +60,20 @@ func anthropicHTTPError(body []byte, status int) (logData, clientData []byte, me
 		logData = body
 	} else {
 		logData, _ = json.Marshal(map[string]any{"raw": string(body)})
-		events, _ := parseAnthropicEvents(body)
-		for _, ev := range events {
-			if ev["type"] == "error" {
-				payload = ev
-				break
+		// Some providers send SSE even for a non-200 response. Parse only
+		// until the first error envelope and retain no list of event payloads.
+		payload = nil
+		decoder := sseDecoder{emit: func(name string, data []byte) {
+			if payload != nil {
+				return
 			}
-		}
+			var ev object
+			if json.Unmarshal(data, &ev) == nil && (name == "error" || ev["type"] == "error") {
+				payload = ev
+			}
+		}}
+		decoder.feed(body)
+		decoder.finish()
 	}
 	envelope, message := normalizeAnthropicError(payload, status)
 	clientData, _ = json.Marshal(envelope)

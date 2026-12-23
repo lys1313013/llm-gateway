@@ -3,7 +3,7 @@
 package handlers
 
 import (
-	"encoding/json"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 
@@ -28,6 +29,11 @@ import (
 func resolveSessionID(c *gin.Context) string {
 	for _, name := range config.Get().SessionIDHeaders {
 		if v := strings.TrimSpace(c.GetHeader(name)); v != "" {
+			// PostgreSQL session_id is varchar(128). A digest preserves grouping
+			// without conflating long identifiers that share the same prefix.
+			if !utf8.ValidString(v) || utf8.RuneCountInString(v) > 128 {
+				return fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(v)))
+			}
 			return v
 		}
 	}
@@ -43,7 +49,8 @@ func ListModels(c *gin.Context) {
 	// —— 它按自己所属团队过滤，没有全量视角。
 	modelRecords, err := db.GetActiveExposedModelsForTeam(c.Request.Context(), middleware.GetTeamID(c))
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"message": err.Error()}})
+		slog.Error("list models", "err", err)
+		proxyError(c, "openai", http.StatusInternalServerError, "internal_server_error", "Model list unavailable")
 		return
 	}
 	data := make([]gin.H, 0, len(modelRecords))
@@ -66,30 +73,21 @@ func ListModels(c *gin.Context) {
 // exposed_model 清单里且 is_active。没有"全局模型"，root 也不豁免 —— root 按
 // 自己所属团队校验，未分配团队的用户一律拒绝。
 //
-// 位置在模型名提取之后、match*Route 之前：先授权再路由，未授权的模型不该
+// 位置在模型名提取之后、selectRoute 之前：先授权再路由，未授权的模型不该
 // 从错误码里泄漏"上游到底有没有配这条路由"。
 func requireModelAccess(c *gin.Context, model, protocol string) bool {
-	fail := func(status int, typ, msg string) bool {
-		if protocol == "anthropic" {
-			c.JSON(status, gin.H{"type": "error", "error": gin.H{"type": typ, "message": msg}})
-		} else {
-			c.JSON(status, gin.H{"error": gin.H{"type": typ, "message": msg}})
-		}
-		return false
-	}
-
 	teamID := middleware.GetTeamID(c)
 	if teamID == nil {
-		return fail(http.StatusForbidden, "permission_error",
+		return proxyError(c, protocol, http.StatusForbidden, "permission_error",
 			fmt.Sprintf("Model '%s' is not available: this account is not assigned to any team", model))
 	}
 	ok, err := db.IsModelExposedToTeam(c.Request.Context(), model, *teamID)
 	if err != nil {
 		slog.Error("model access check", "err", err, "model", model)
-		return fail(http.StatusInternalServerError, "internal_server_error", err.Error())
+		return proxyError(c, protocol, http.StatusInternalServerError, "internal_server_error", "Model access check failed")
 	}
 	if !ok {
-		return fail(http.StatusForbidden, "permission_error",
+		return proxyError(c, protocol, http.StatusForbidden, "permission_error",
 			fmt.Sprintf("Model '%s' is not available to your team", model))
 	}
 	return true
@@ -104,96 +102,149 @@ func routeTeamID(c *gin.Context) int {
 	return 0
 }
 
-// ---------------------------------------------------------------------------
-// /v1/chat/completions  (OpenAI)
-// ---------------------------------------------------------------------------
+// Bound requests even when clients talk directly to Go or use chunked transfer.
+const maxRequestBytes = 100 << 20
 
-func ChatCompletions(c *gin.Context) {
-	body, err := io.ReadAll(c.Request.Body)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{
-			"message": "Request body must be JSON", "type": "invalid_request_error",
-		}})
+func readBody(c *gin.Context, protocol string, limit int64) ([]byte, bool) {
+	var body []byte
+	var err error
+	if c.Request.ContentLength > limit {
+		err = &http.MaxBytesError{Limit: limit}
+	} else {
+		body, err = io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, limit))
+	}
+	if err == nil {
+		return body, true
+	}
+	status, msg := http.StatusBadRequest, "Request body must be JSON"
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		status, msg = http.StatusRequestEntityTooLarge, "Request body too large"
+	}
+	if protocol == "" {
+		c.JSON(status, gin.H{"success": false, "message": msg})
+	} else {
+		proxyError(c, protocol, status, "invalid_request_error", msg)
+	}
+	return nil, false
+}
+
+func proxyError(c *gin.Context, protocol string, status int, kind, message string) bool {
+	out := gin.H{"error": gin.H{"message": message, "type": kind}}
+	if protocol == "anthropic" {
+		out["type"] = "error"
+	}
+	c.JSON(status, out)
+	return false
+}
+
+func ChatCompletions(c *gin.Context)   { publicRequest(c, "openai") }
+func AnthropicMessages(c *gin.Context) { publicRequest(c, "anthropic") }
+func Responses(c *gin.Context)         { publicRequest(c, "responses") }
+
+func publicRequest(c *gin.Context, protocol string) {
+	body, ok := readBody(c, protocol, maxRequestBytes)
+	if !ok {
 		return
 	}
-	var data map[string]any
-	if err := json.Unmarshal(body, &data); err != nil || data == nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{
-			"message": "Request body must be JSON", "type": "invalid_request_error",
-		}})
+	model, stream, err := proxy.InspectRequest(body)
+	if err != nil || model == "" {
+		proxyError(c, protocol, http.StatusBadRequest, "invalid_request_error", "A JSON object with a model and optional boolean stream is required")
 		return
 	}
-
-	model, _ := data["model"].(string)
-
-	if slog.Default().Enabled(c.Request.Context(), slog.LevelInfo) {
-		headers := hdrpkg.FromMap(collectHeaders(c.Request.Header))
-		slog.Info("chat: received", "headers", headers, "body", string(body))
-	}
-
-	if !requireModelAccess(c, model, "openai") {
+	if !requireModelAccess(c, model, protocol) {
 		return
 	}
+	forwardRequest(c, body, model, protocol, routeTeamID(c), stream, false)
+}
 
-	route := matchOpenAIRoute(c, model)
-	if route == nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": gin.H{
-			"message": fmt.Sprintf("No route matched for model '%s'", model),
-			"type":    "invalid_request_error",
-		}})
-		return
-	}
-
-	target := buildOpenAITargetURL(route.OpenAIBaseURL)
-
-	cfg := gatewaymodels.ProxyConfig{
-		TargetURL:      target,
-		APIKey:         strDeref(route.APIKey),
-		Timeout:        route.Timeout,
-		LogRequests:    route.LogRequests,
-		LogResponses:   route.LogResponses,
-		Model:          strDeref(route.TargetModel, model),
-		Protocol:       "openai",
-		ProviderID:     route.ProviderID,
-		ProviderName:   strDeref(route.ProviderName),
-		RequestHeaders: hdrpkg.FromMap(collectHeaders(c.Request.Header)),
-		SessionID:      resolveSessionID(c),
-		UserID:         c.GetInt(middleware.CtxUserID),
-		ClientAPIKeyID: c.GetInt(middleware.CtxAPIKeyID),
-	}
-
-	status, headers, bodyRC, isStream, err := proxy.HandleOpenAI(c.Request.Context(), body, cfg)
-	if err != nil {
-		slog.Error("chat proxy", "err", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{
-			"message": err.Error(), "type": "internal_server_error",
-		}})
-		return
-	}
-
-	if isStream {
-		writeStream(c, status, headers, bodyRC)
-		return
-	}
-
-	// Non-streaming: read body, return as JSON
-	if bodyRC == nil {
-		c.JSON(status, gin.H{"error": gin.H{
-			"message": "upstream error", "type": "api_error",
-		}})
-		return
-	}
-	defer bodyRC.Close()
-	respBody, _ := io.ReadAll(bodyRC)
-	if status != http.StatusOK {
-		// Try to forward the upstream error JSON
-		var parsed any
-		if json.Unmarshal(respBody, &parsed) == nil {
-			c.Data(status, "application/json", respBody)
-			return
+// The DB orders routes by priority and ID. A matching pattern without an
+// endpoint for this protocol must not shadow a later eligible route.
+func selectRoute(routes []gatewaymodels.ModelRoute, model, protocol string) (*gatewaymodels.ModelRoute, string) {
+	for i := range routes {
+		r := &routes[i]
+		var base *string
+		switch protocol {
+		case "openai":
+			base = r.OpenAIBaseURL
+		case "anthropic":
+			base = r.AnthropicBaseURL
+		case "responses":
+			base = r.ResponsesBaseURL
+		}
+		if base == nil || *base == "" || !matchModel(r.ModelPattern, model) {
+			continue
+		}
+		switch protocol {
+		case "openai":
+			return r, buildOpenAITargetURL(base)
+		case "anthropic":
+			return r, buildAnthropicTargetURL(*base)
+		case "responses":
+			return r, buildResponsesTargetURL(base)
 		}
 	}
-	c.Data(status, "application/json", respBody)
+	return nil, ""
+}
+
+// Public and management requests have separate permission checks. Both
+// forward only after the caller has established an authorized team.
+func forwardRequest(c *gin.Context, body []byte, model, protocol string, teamID int, stream, test bool) {
+	routes, err := db.GetActiveRoutes(c.Request.Context(), teamID)
+	if err != nil {
+		slog.Error("get active routes", "err", err, "team_id", teamID)
+		proxyError(c, protocol, http.StatusServiceUnavailable, "api_error", "Route lookup unavailable")
+		return
+	}
+	route, target := selectRoute(routes, model, protocol)
+	if route == nil {
+		kind := "invalid_request_error"
+		if protocol == "anthropic" {
+			kind = "not_found_error"
+		}
+		proxyError(c, protocol, http.StatusNotFound, kind, fmt.Sprintf("No route matched for model '%s'", model))
+		return
+	}
+	cfg := gatewaymodels.ProxyConfig{
+		RequestModel: model, RequestStream: stream,
+		TargetURL: target, APIKey: strDeref(route.APIKey), Timeout: route.Timeout,
+		LogRequests: route.LogRequests, LogResponses: route.LogResponses,
+		Model: defaultStr(strDeref(route.TargetModel), model), Protocol: protocol,
+		ProviderID: route.ProviderID, ProviderName: strDeref(route.ProviderName),
+		UserID: c.GetInt(middleware.CtxUserID),
+	}
+	if !test {
+		cfg.SessionID = resolveSessionID(c)
+		cfg.ClientAPIKeyID = c.GetInt(middleware.CtxAPIKeyID)
+		if cfg.LogRequests {
+			cfg.RequestHeaders = hdrpkg.FromHTTPHeader(c.Request.Header)
+		}
+	}
+	handle := proxy.HandleOpenAI
+	switch protocol {
+	case "anthropic":
+		cfg.AnthropicVersion = defaultStr(c.GetHeader("anthropic-version"), "2023-06-01")
+		handle = proxy.HandleAnthropic
+	case "responses":
+		handle = proxy.HandleResponses
+	}
+	status, headers, rc, stream, err := handle(c.Request.Context(), body, cfg)
+	if err != nil {
+		slog.Error("proxy failure", "protocol", protocol, "err", err)
+		proxyError(c, protocol, http.StatusInternalServerError, "internal_server_error", "Proxy request failed")
+		return
+	}
+	if rc == nil {
+		proxyError(c, protocol, status, "api_error", "upstream error")
+		return
+	}
+	if stream {
+		writeStream(c, status, headers, rc)
+		return
+	}
+	defer rc.Close()
+	// Non-streaming proxy responses are already fully buffered.
+	c.DataFromReader(status, -1, "application/json", rc, nil)
 }
 
 func writeStream(c *gin.Context, status int, headers http.Header, body io.ReadCloser) {
@@ -235,25 +286,6 @@ func writeStream(c *gin.Context, status int, headers http.Header, body io.ReadCl
 	}
 }
 
-func matchOpenAIRoute(c *gin.Context, model string) *gatewaymodels.ModelRoute {
-	routes, err := db.GetActiveRoutes(c.Request.Context(), routeTeamID(c))
-	if err != nil {
-		slog.Error("get active routes", "err", err)
-		return nil
-	}
-	for i := range routes {
-		r := &routes[i]
-		if r.OpenAIBaseURL == nil || *r.OpenAIBaseURL == "" {
-			continue
-		}
-		matched := matchModel(r.ModelPattern, model)
-		if matched {
-			return r
-		}
-	}
-	return nil
-}
-
 func buildOpenAITargetURL(base *string) string {
 	b := strings.TrimRight(strDeref(base), "/")
 	if strings.HasSuffix(b, "/chat/completions") {
@@ -277,6 +309,9 @@ func strDeref(p *string, def ...string) string {
 // "tencent*" correctly matches "tencent/hy3:free".
 func matchModel(pattern, model string) bool {
 	// Convert glob to regex: escape everything then replace \* with .* and \? with .
+	if !strings.ContainsAny(pattern, "*?") {
+		return pattern == model
+	}
 	escaped := regexp.QuoteMeta(pattern)
 	escaped = strings.ReplaceAll(escaped, `\*`, ".*")
 	escaped = strings.ReplaceAll(escaped, `\?`, ".")
@@ -287,233 +322,11 @@ func matchModel(pattern, model string) bool {
 	return re.MatchString(model)
 }
 
-func collectHeaders(h http.Header) map[string]string {
-	out := make(map[string]string, len(h))
-	for k, v := range h {
-		if len(v) == 0 {
-			continue
-		}
-		out[k] = strings.Join(v, ", ")
-	}
-	return out
-}
-
-// ---------------------------------------------------------------------------
-// /v1/messages  (Anthropic)
-// ---------------------------------------------------------------------------
-
-func AnthropicMessages(c *gin.Context) {
-	body, err := io.ReadAll(c.Request.Body)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"type":  "error",
-			"error": gin.H{"type": "invalid_request_error", "message": "Request body must be JSON"},
-		})
-		return
-	}
-	var data map[string]any
-	if err := json.Unmarshal(body, &data); err != nil || data == nil {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"type":  "error",
-			"error": gin.H{"type": "invalid_request_error", "message": "Request body must be JSON"},
-		})
-		return
-	}
-	model, _ := data["model"].(string)
-
-	if !requireModelAccess(c, model, "anthropic") {
-		return
-	}
-
-	route := matchAnthropicRoute(c, model)
-	if route == nil {
-		c.JSON(http.StatusNotFound, gin.H{
-			"type":  "error",
-			"error": gin.H{"type": "not_found_error", "message": fmt.Sprintf("No route matched for model '%s'", model)},
-		})
-		return
-	}
-
-	base := strings.TrimRight(strDeref(route.AnthropicBaseURL), "/")
-	target := base + "/v1/messages"
-
-	cfg := gatewaymodels.ProxyConfig{
-		TargetURL:        target,
-		APIKey:           strDeref(route.APIKey),
-		Timeout:          route.Timeout,
-		LogRequests:      route.LogRequests,
-		LogResponses:     route.LogResponses,
-		Model:            strDeref(route.TargetModel, model),
-		Protocol:         "anthropic",
-		AnthropicVersion: defaultStr(c.GetHeader("anthropic-version"), "2023-06-01"),
-		ProviderID:       route.ProviderID,
-		ProviderName:     strDeref(route.ProviderName),
-		RequestHeaders:   hdrpkg.FromMap(collectHeaders(c.Request.Header)),
-		SessionID:        resolveSessionID(c),
-		UserID:           c.GetInt(middleware.CtxUserID),
-		ClientAPIKeyID:   c.GetInt(middleware.CtxAPIKeyID),
-	}
-
-	status, headers, bodyRC, isStream, err := proxy.HandleAnthropic(c.Request.Context(), body, cfg)
-	if err != nil {
-		slog.Error("anthropic proxy", "err", err)
-		c.JSON(http.StatusInternalServerError, gin.H{
-			"type":  "error",
-			"error": gin.H{"type": "internal_server_error", "message": err.Error()},
-		})
-		return
-	}
-
-	if isStream {
-		writeStream(c, status, headers, bodyRC)
-		return
-	}
-	if bodyRC == nil {
-		c.JSON(status, gin.H{
-			"type":  "error",
-			"error": gin.H{"type": "api_error", "message": "upstream error"},
-		})
-		return
-	}
-	defer bodyRC.Close()
-	respBody, _ := io.ReadAll(bodyRC)
-	c.Data(status, "application/json", respBody)
-}
-
-func matchAnthropicRoute(c *gin.Context, model string) *gatewaymodels.ModelRoute {
-	routes, err := db.GetActiveRoutes(c.Request.Context(), routeTeamID(c))
-	if err != nil {
-		slog.Error("get active routes", "err", err)
-		return nil
-	}
-	for i := range routes {
-		r := &routes[i]
-		if r.AnthropicBaseURL == nil || *r.AnthropicBaseURL == "" {
-			continue
-		}
-		matched := matchModel(r.ModelPattern, model)
-		if matched {
-			return r
-		}
-	}
-	return nil
-}
-
-// strconv import kept for utility helpers
 func defaultStr(s, def string) string {
 	if s == "" {
 		return def
 	}
 	return s
-}
-
-// ---------------------------------------------------------------------------
-// /v1/responses  (OpenAI Responses API)
-// ---------------------------------------------------------------------------
-
-func Responses(c *gin.Context) {
-	body, err := io.ReadAll(c.Request.Body)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{
-			"message": "Request body must be JSON", "type": "invalid_request_error",
-		}})
-		return
-	}
-	var data map[string]any
-	if err := json.Unmarshal(body, &data); err != nil || data == nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{
-			"message": "Request body must be JSON", "type": "invalid_request_error",
-		}})
-		return
-	}
-
-	model, _ := data["model"].(string)
-
-	if slog.Default().Enabled(c.Request.Context(), slog.LevelInfo) {
-		headers := hdrpkg.FromMap(collectHeaders(c.Request.Header))
-		slog.Info("responses: received", "headers", headers, "body", string(body))
-	}
-
-	if !requireModelAccess(c, model, "responses") {
-		return
-	}
-
-	route := matchResponsesRoute(c, model)
-	if route == nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": gin.H{
-			"message": fmt.Sprintf("No route matched for model '%s'", model),
-			"type":    "invalid_request_error",
-		}})
-		return
-	}
-
-	target := buildResponsesTargetURL(route.ResponsesBaseURL)
-
-	cfg := gatewaymodels.ProxyConfig{
-		TargetURL:      target,
-		APIKey:         strDeref(route.APIKey),
-		Timeout:        route.Timeout,
-		LogRequests:    route.LogRequests,
-		LogResponses:   route.LogResponses,
-		Model:          strDeref(route.TargetModel, model),
-		Protocol:       "responses",
-		ProviderID:     route.ProviderID,
-		ProviderName:   strDeref(route.ProviderName),
-		RequestHeaders: hdrpkg.FromMap(collectHeaders(c.Request.Header)),
-		SessionID:      resolveSessionID(c),
-		UserID:         c.GetInt(middleware.CtxUserID),
-		ClientAPIKeyID: c.GetInt(middleware.CtxAPIKeyID),
-	}
-
-	status, headers, bodyRC, isStream, err := proxy.HandleResponses(c.Request.Context(), body, cfg)
-	if err != nil {
-		slog.Error("responses proxy", "err", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{
-			"message": err.Error(), "type": "internal_server_error",
-		}})
-		return
-	}
-
-	if isStream {
-		writeStream(c, status, headers, bodyRC)
-		return
-	}
-
-	if bodyRC == nil {
-		c.JSON(status, gin.H{"error": gin.H{
-			"message": "upstream error", "type": "api_error",
-		}})
-		return
-	}
-	defer bodyRC.Close()
-	respBody, _ := io.ReadAll(bodyRC)
-	if status != http.StatusOK {
-		var parsed any
-		if json.Unmarshal(respBody, &parsed) == nil {
-			c.Data(status, "application/json", respBody)
-			return
-		}
-	}
-	c.Data(status, "application/json", respBody)
-}
-
-func matchResponsesRoute(c *gin.Context, model string) *gatewaymodels.ModelRoute {
-	routes, err := db.GetActiveRoutes(c.Request.Context(), routeTeamID(c))
-	if err != nil {
-		slog.Error("get active routes", "err", err)
-		return nil
-	}
-	for i := range routes {
-		r := &routes[i]
-		if r.ResponsesBaseURL == nil || *r.ResponsesBaseURL == "" {
-			continue
-		}
-		matched := matchModel(r.ModelPattern, model)
-		if matched {
-			return r
-		}
-	}
-	return nil
 }
 
 func buildResponsesTargetURL(base *string) string {

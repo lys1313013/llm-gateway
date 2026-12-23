@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/lys1313013/llm-gateway/backend/internal/models"
@@ -78,47 +79,109 @@ type UpdateProviderInput struct {
 	QuotaRefreshToken *string `json:"quota_refresh_token,omitempty"`
 	QuotaAccountID    *string `json:"quota_account_id,omitempty"`
 	IsActive          *bool   `json:"is_active,omitempty"`
+	ClearAPIKey       bool    `json:"clear_api_key,omitempty"`
+	ClearQuotaTokens  bool    `json:"clear_quota_tokens,omitempty"`
+}
+
+var (
+	ErrProviderDestination = errors.New("更改接口或配额地址时，需要重新填写或明确清除相关凭据")
+	ErrProviderInput       = errors.New("请检查产商名称和凭据，清除和替换不能同时提交，配额令牌需成对填写")
+)
+
+func providerValue(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
+}
+
+// Merge only while holding the row lock. Blank inputs preserve the current
+// credential, including tokens rotated after the form was opened. Never
+// reuse it for an endpoint supplied by the editor.
+func (in *UpdateProviderInput) mergeCredentials(p models.Provider) error {
+	newKey := strings.TrimSpace(providerValue(in.APIKey)) != ""
+	newAccess := strings.TrimSpace(providerValue(in.QuotaAccessToken)) != ""
+	newRefresh := strings.TrimSpace(providerValue(in.QuotaRefreshToken)) != ""
+	if strings.TrimSpace(in.Name) == "" || newAccess != newRefresh ||
+		(in.ClearAPIKey && newKey) || (in.ClearQuotaTokens && newAccess) {
+		return ErrProviderInput
+	}
+	quotaChanged := providerValue(in.QuotaURL) != providerValue(p.QuotaURL) ||
+		providerValue(in.QuotaFormat) != providerValue(p.QuotaFormat)
+	if in.ClearAPIKey {
+		in.APIKey = nil
+	} else if !newKey {
+		if providerValue(p.APIKey) != "" && (quotaChanged ||
+			providerValue(in.OpenAIBaseURL) != providerValue(p.OpenAIBaseURL) ||
+			providerValue(in.AnthropicBaseURL) != providerValue(p.AnthropicBaseURL) ||
+			providerValue(in.ResponsesBaseURL) != providerValue(p.ResponsesBaseURL)) {
+			return ErrProviderDestination
+		}
+		in.APIKey = p.APIKey
+	}
+	if in.ClearQuotaTokens {
+		in.QuotaAccessToken, in.QuotaRefreshToken = nil, nil
+	} else if !newAccess {
+		if (providerValue(p.QuotaAccessToken) != "" || providerValue(p.QuotaRefreshToken) != "") &&
+			(quotaChanged || providerValue(in.QuotaAccountID) != providerValue(p.QuotaAccountID)) {
+			return ErrProviderDestination
+		}
+		in.QuotaAccessToken, in.QuotaRefreshToken = p.QuotaAccessToken, p.QuotaRefreshToken
+	}
+	return nil
 }
 
 func UpdateProvider(ctx context.Context, id int, in UpdateProviderInput) (*models.Provider, error) {
-	row := mustHavePool().QueryRow(ctx, `
-		UPDATE provider
-		   SET name = $2,
-		       openai_base_url = $3,
-		       anthropic_base_url = $4,
-		       responses_base_url = $5,
-		       api_key = $6,
-		       remark = $7,
-		       quota_url = $8,
-		       quota_format = $9,
-		       quota_access_token = $10,
-		       quota_refresh_token = $11,
-		       quota_account_id = $12,
-		       is_active = COALESCE($13, is_active),
-		       update_time = CURRENT_TIMESTAMP
-		 WHERE id = $1
-		RETURNING `+providerSelectCols,
-		id, in.Name, in.OpenAIBaseURL, in.AnthropicBaseURL, in.ResponsesBaseURL, in.APIKey, in.Remark, in.QuotaURL, in.QuotaFormat, in.QuotaAccessToken, in.QuotaRefreshToken, in.QuotaAccountID, in.IsActive)
-	p, err := scanProvider(row)
-	if err != nil {
-		if errors.Is(err, ErrNotFound) {
-			return nil, nil
-		}
-		return nil, err
+	if in.IsActive != nil && in == (UpdateProviderInput{IsActive: in.IsActive}) {
+		return scanProvider(mustHavePool().QueryRow(ctx, `
+			UPDATE provider SET is_active = $2, update_time = CURRENT_TIMESTAMP
+			 WHERE id = $1 RETURNING `+providerSelectCols, id, *in.IsActive))
 	}
-	return p, nil
+	var updated *models.Provider
+	err := withTx(ctx, func(tx pgx.Tx) error {
+		current, err := scanProvider(tx.QueryRow(ctx,
+			`SELECT `+providerSelectCols+` FROM provider WHERE id = $1 FOR UPDATE`, id))
+		if err != nil {
+			return err
+		}
+		if err := in.mergeCredentials(*current); err != nil {
+			return err
+		}
+		updated, err = scanProvider(tx.QueryRow(ctx, `
+			UPDATE provider
+			   SET name = $2, openai_base_url = $3, anthropic_base_url = $4, responses_base_url = $5,
+			       api_key = $6, remark = $7, quota_url = $8, quota_format = $9,
+			       quota_access_token = $10, quota_refresh_token = $11, quota_account_id = $12,
+			       is_active = COALESCE($13, is_active), update_time = CURRENT_TIMESTAMP
+			 WHERE id = $1
+			RETURNING `+providerSelectCols,
+			id, in.Name, in.OpenAIBaseURL, in.AnthropicBaseURL, in.ResponsesBaseURL, in.APIKey, in.Remark,
+			in.QuotaURL, in.QuotaFormat, in.QuotaAccessToken, in.QuotaRefreshToken, in.QuotaAccountID, in.IsActive))
+		return err
+	})
+	return updated, err
 }
 
-// UpdateProviderQuotaTokens persists rotated OAuth tokens after a quota
-// fetcher refreshed them upstream (e.g. Codex/ChatGPT token rotation).
-func UpdateProviderQuotaTokens(ctx context.Context, id int, accessToken, refreshToken string) error {
-	_, err := mustHavePool().Exec(ctx, `
+// Do not overwrite an administrator's replacement or another instance's
+// rotation while the OAuth exchange was in flight.
+func UpdateProviderQuotaTokens(ctx context.Context, p models.Provider, accessToken, refreshToken string) error {
+	tag, err := mustHavePool().Exec(ctx, `
 		UPDATE provider
-		   SET quota_access_token = $2,
-		       quota_refresh_token = $3,
-		       update_time = CURRENT_TIMESTAMP
-		 WHERE id = $1`, id, accessToken, refreshToken)
-	return err
+		   SET quota_access_token = $2, quota_refresh_token = $3, update_time = CURRENT_TIMESTAMP
+		 WHERE id = $1
+		   AND quota_access_token IS NOT DISTINCT FROM $4
+		   AND quota_refresh_token IS NOT DISTINCT FROM $5
+		   AND quota_url IS NOT DISTINCT FROM $6
+		   AND quota_format IS NOT DISTINCT FROM $7
+		   AND quota_account_id IS NOT DISTINCT FROM $8`,
+		p.ID, accessToken, refreshToken, p.QuotaAccessToken, p.QuotaRefreshToken, p.QuotaURL, p.QuotaFormat, p.QuotaAccountID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 func UpdateProviderOpenAIAdminKey(ctx context.Context, p models.Provider, key string) error {

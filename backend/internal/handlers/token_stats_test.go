@@ -36,7 +36,7 @@ func TestTokenStatsAttribution(t *testing.T) {
 	for i := range secrets {
 		key, hash, prefix := auth.GenerateAPIKey()
 		rec, err := db.CreateAPIKey(ctx, db.CreateAPIKeyInput{
-			UserID: owner, Name: "same", KeyValue: &key, KeyHash: hash, KeyPrefix: prefix,
+			UserID: owner, Name: "same", KeyHash: hash, KeyPrefix: prefix,
 		})
 		if err != nil {
 			t.Fatal(err)

@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -112,65 +113,95 @@ func CreateRoute(ctx context.Context, in CreateRouteInput) (*models.ModelRoute, 
 		active = *in.IsActive
 	}
 
-	// Insert returns the id, then we fetch the joined record.
-	var newID int
-	err := mustHavePool().QueryRow(ctx, `
+	return writeRoute(ctx, `
 		INSERT INTO model_route (
 			model_pattern, route_type, provider_id, target_model,
 			timeout, log_requests, log_responses, priority, is_active, team_id
 		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
 		RETURNING id`,
 		in.ModelPattern, in.RouteType, in.ProviderID, in.TargetModel,
-		timeout, logReq, logResp, prio, active, in.TeamID).Scan(&newID)
+		timeout, logReq, logResp, prio, active, in.TeamID)
+}
+
+// Return the joined route from the same transaction. A failed read must not
+// leave a committed route that the gateway cannot load.
+func writeRoute(ctx context.Context, query string, args ...any) (*models.ModelRoute, error) {
+	var result *models.ModelRoute
+	err := withTx(ctx, func(tx pgx.Tx) error {
+		var id int
+		if err := tx.QueryRow(ctx, query, args...).Scan(&id); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrNotFound
+			}
+			return err
+		}
+		var err error
+		result, err = scanRoute(tx.QueryRow(ctx, `SELECT `+routeSelectCols+routeFromJoin+` WHERE r.id = $1`, id))
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
-	row := mustHavePool().QueryRow(ctx,
-		`SELECT `+routeSelectCols+routeFromJoin+` WHERE r.id = $1`, newID)
-	return scanRoute(row)
+	return result, nil
 }
 
 type UpdateRouteInput struct {
-	ModelPattern  string  `json:"model_pattern"`
-	RouteType     string  `json:"route_type"`
-	ProviderID    *int    `json:"provider_id,omitempty"`
-	TargetModel   *string `json:"target_model,omitempty"`
-	Timeout       *int    `json:"timeout,omitempty"`
-	LogRequests   *bool   `json:"log_requests,omitempty"`
-	LogResponses  *bool   `json:"log_responses,omitempty"`
-	Priority      *int    `json:"priority,omitempty"`
-	IsActive      *bool   `json:"is_active,omitempty"`
-	// 可选：不传则保持原归属（不能像其他字段那样直接覆盖成 NULL）
-	TeamID *int `json:"team_id,omitempty"`
+	ModelPattern string  `json:"model_pattern"`
+	RouteType    string  `json:"route_type"`
+	ProviderID   *int    `json:"provider_id,omitempty"`
+	TargetModel  *string `json:"target_model,omitempty"`
+	Timeout      *int    `json:"timeout,omitempty"`
+	LogRequests  *bool   `json:"log_requests,omitempty"`
+	LogResponses *bool   `json:"log_responses,omitempty"`
+	Priority     *int    `json:"priority,omitempty"`
+	IsActive     *bool   `json:"is_active,omitempty"`
+	TeamID       *int    `json:"team_id,omitempty"`
+	// Compare with the team authorized by the handler in case ownership changed.
+	ExpectedTeamID *int `json:"-"`
+}
+
+// Omission keeps the model override. Both null and "" explicitly remove it.
+func (in *UpdateRouteInput) UnmarshalJSON(data []byte) error {
+	type fields UpdateRouteInput
+	var payload struct {
+		fields
+		TargetModel json.RawMessage `json:"target_model"`
+	}
+	if err := json.Unmarshal(data, &payload); err != nil {
+		return err
+	}
+	if payload.TargetModel != nil {
+		var target string
+		if err := json.Unmarshal(payload.TargetModel, &target); err != nil {
+			return err
+		}
+		payload.fields.TargetModel = &target
+	}
+	*in = UpdateRouteInput(payload.fields)
+	return nil
 }
 
 func UpdateRoute(ctx context.Context, id int, in UpdateRouteInput) (*models.ModelRoute, error) {
-	// Update first, then re-select with the join (RETURNING can't include JOINs).
-	_, err := mustHavePool().Exec(ctx, `
+	return writeRoute(ctx, `
 		UPDATE model_route SET
-			model_pattern = $2, route_type = $3, provider_id = $4, target_model = $5,
-			timeout = $6, log_requests = $7, log_responses = $8, priority = $9,
-			is_active = $10, team_id = COALESCE($11, team_id), update_time = CURRENT_TIMESTAMP
-		WHERE id = $1`,
+			model_pattern = COALESCE(NULLIF($2, ''), model_pattern),
+			route_type = COALESCE(NULLIF($3, ''), route_type),
+			provider_id = COALESCE($4, provider_id),
+			target_model = NULLIF(COALESCE($5, target_model), ''),
+			timeout = COALESCE($6, timeout),
+			log_requests = COALESCE($7, log_requests),
+			log_responses = COALESCE($8, log_responses),
+			priority = COALESCE($9, priority),
+			is_active = COALESCE($10, is_active),
+			team_id = COALESCE($11, team_id), update_time = CURRENT_TIMESTAMP
+		WHERE id = $1 AND team_id = COALESCE($12, team_id)
+		RETURNING id`,
 		id, in.ModelPattern, in.RouteType, in.ProviderID, in.TargetModel,
-		in.Timeout, in.LogRequests, in.LogResponses, in.Priority, in.IsActive, in.TeamID)
-	if err != nil {
-		return nil, err
-	}
-	row := mustHavePool().QueryRow(ctx,
-		`SELECT `+routeSelectCols+routeFromJoin+` WHERE r.id = $1`, id)
-	r, err := scanRoute(row)
-	if err != nil {
-		if errors.Is(err, ErrNotFound) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	return r, nil
+		in.Timeout, in.LogRequests, in.LogResponses, in.Priority, in.IsActive, in.TeamID, in.ExpectedTeamID)
 }
 
-func DeleteRoute(ctx context.Context, id int) error {
-	tag, err := mustHavePool().Exec(ctx, `DELETE FROM model_route WHERE id = $1`, id)
+func DeleteRoute(ctx context.Context, id, teamID int) error {
+	tag, err := mustHavePool().Exec(ctx, `DELETE FROM model_route WHERE id = $1 AND team_id = $2`, id, teamID)
 	if err != nil {
 		return err
 	}

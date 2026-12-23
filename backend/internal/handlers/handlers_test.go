@@ -290,26 +290,63 @@ func TestProviderCRUD(t *testing.T) {
 
 	// Create
 	w, pbody := doJSON(t, r, "POST", "/api/provider", map[string]any{
-		"name":            fmt.Sprintf("gtest_provider_%d", suffix),
-		"openai_base_url": "https://example.com/v1",
-		"api_key":         "sk-test",
-		"remark":          "go test",
+		"name":                fmt.Sprintf("gtest_provider_%d", suffix),
+		"openai_base_url":     "https://example.com/v1",
+		"api_key":             "sk-test",
+		"quota_access_token":  "synthetic-access",
+		"quota_refresh_token": "synthetic-refresh",
+		"remark":              "go test",
 	}, auth)
 	if w.Code != 200 {
 		t.Fatalf("create provider: %d: %s", w.Code, w.Body.String())
 	}
 	pid, _ := pbody["data"].(map[string]any)["id"].(float64)
+	path := fmt.Sprintf("/api/provider/%d", int(pid))
+	assertRedacted := func(w *httptest.ResponseRecorder) {
+		t.Helper()
+		for _, secret := range []string{"sk-test", "synthetic-access", "synthetic-refresh"} {
+			if strings.Contains(w.Body.String(), secret) {
+				t.Fatal("provider response exposed a credential")
+			}
+		}
+	}
+	assertRedacted(w)
+	if pbody["data"].(map[string]any)["has_api_key"] != true {
+		t.Fatal("missing provider key status")
+	}
 
 	// List
 	w, _ = doJSON(t, r, "GET", "/api/provider", nil, auth)
 	if w.Code != 200 {
 		t.Fatalf("list providers: %d", w.Code)
 	}
+	assertRedacted(w)
 
 	// Get
 	w, _ = doJSON(t, r, "GET", fmt.Sprintf("/api/provider/%d", int(pid)), nil, auth)
 	if w.Code != 200 {
 		t.Fatalf("get provider: %d", w.Code)
+	}
+	assertRedacted(w)
+	w, _ = doJSON(t, r, "PUT", path, map[string]bool{"is_active": false}, auth)
+	if w.Code != http.StatusOK {
+		t.Fatalf("toggle provider: %d", w.Code)
+	}
+	assertRedacted(w)
+	p, err := db.GetProvider(t.Context(), int(pid))
+	if err != nil || p == nil || p.IsActive || p.APIKey == nil || *p.APIKey != "sk-test" ||
+		p.QuotaRefreshToken == nil || *p.QuotaRefreshToken != "synthetic-refresh" {
+		t.Fatal("toggle must leave stored credentials intact")
+	}
+	if err := db.UpdateProviderQuotaTokens(t.Context(), *p, "rotated-access", "rotated-refresh"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateProviderQuotaTokens(t.Context(), *p, "stale-access", "stale-refresh"); err != db.ErrNotFound {
+		t.Fatal("stale rotation must not overwrite fresh credentials")
+	}
+	w, _ = doJSON(t, r, "PUT", path, map[string]any{"name": p.Name, "openai_base_url": "https://different.invalid"}, auth)
+	if w.Code != http.StatusBadRequest {
+		t.Fatal("destination change must not reuse an existing key")
 	}
 
 	// Update
@@ -321,6 +358,19 @@ func TestProviderCRUD(t *testing.T) {
 	}, auth)
 	if w.Code != 200 {
 		t.Fatalf("update provider: %d", w.Code)
+	}
+	assertRedacted(w)
+	p, err = db.GetProvider(t.Context(), int(pid))
+	if err != nil || p == nil || p.APIKey == nil || *p.APIKey != "sk-test2" ||
+		p.QuotaRefreshToken == nil || *p.QuotaRefreshToken != "rotated-refresh" {
+		t.Fatal("replacement key must preserve rotated quota tokens")
+	}
+	w, _ = doJSON(t, r, "PUT", path, map[string]any{
+		"name": p.Name, "openai_base_url": p.OpenAIBaseURL, "clear_api_key": true, "clear_quota_tokens": true,
+	}, auth)
+	p, err = db.GetProvider(t.Context(), int(pid))
+	if w.Code != http.StatusOK || err != nil || p == nil || p.APIKey != nil || p.QuotaRefreshToken != nil || p.QuotaAccessToken != nil {
+		t.Fatal("explicit clear must remove stored credentials")
 	}
 
 	// Delete
@@ -1422,7 +1472,41 @@ func TestProviderPresets(t *testing.T) {
 }
 
 func TestProviderQuotaEndpoints(t *testing.T) {
-	t.Skip("skipping: quota endpoints require quota.Global init in test")
+	r := setupRouter(t)
+	quota.InitGlobal(quota.NewFetcher())
+	admin := registerAndPromote(t, r, "gtest_quota")
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Header.Get("Authorization") != "Bearer quota-fixture" {
+			t.Error("missing provider credential")
+		}
+		fmt.Fprint(w, `{"is_available":true,"balance_infos":[{"currency":"CNY","total_balance":"12.34"}]}`)
+	}))
+	defer mock.Close()
+	payload := map[string]any{"name": fmt.Sprintf("quota_test_%d", time.Now().UnixNano()), "api_key": "quota-fixture", "quota_url": mock.URL, "quota_format": "deepseek"}
+	w, result := doJSON(t, r, "POST", "/api/provider", payload, admin)
+	if w.Code != 200 {
+		t.Fatal(w.Code)
+	}
+	path := fmt.Sprintf("/api/provider/%.0f", result["data"].(map[string]any)["id"])
+	defer doJSON(t, r, "DELETE", path, nil, admin)
+	for _, tc := range []struct {
+		method, url string
+		want        int
+	}{
+		{"GET", path + "/quota", 404}, {"POST", path + "/quota/refresh", 200}, {"GET", path + "/quota", 200}, {"GET", "/api/provider/quota", 200},
+	} {
+		w, _ := doJSON(t, r, tc.method, tc.url, nil, admin)
+		if w.Code != tc.want || strings.Contains(w.Body.String(), "quota-fixture") || (tc.want == 200 && !strings.Contains(w.Body.String(), "12.34")) {
+			t.Fatalf("%s %s: unexpected quota response %d", tc.method, tc.url, w.Code)
+		}
+	}
+	payload["api_key"] = "new-credential"
+	if w, _ := doJSON(t, r, "PUT", path, payload, admin); w.Code != 200 {
+		t.Fatal(w.Code)
+	}
+	if w, _ := doJSON(t, r, "GET", path+"/quota", nil, admin); w.Code != 404 {
+		t.Fatal("outdated snapshot survived credential change")
+	}
 }
 
 // ---------------------------------------------------------------------------

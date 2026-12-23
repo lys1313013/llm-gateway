@@ -10,7 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/lys1313013/llm-gateway/backend/internal/db"
 	"github.com/lys1313013/llm-gateway/backend/internal/models"
 )
 
@@ -141,7 +140,7 @@ type chatGPTRefreshResponse struct {
 // FetchProvider implements ProviderFetcher: the wham/usage endpoint needs a
 // refreshable Codex OAuth access token rather than the static api_key, so
 // this format takes over the whole request.
-func (p chatGPTParser) FetchProvider(ctx context.Context, f *Fetcher, prov models.Provider) (Snapshot, error) {
+func (p chatGPTParser) FetchProvider(ctx context.Context, f *Fetcher, prov *models.Provider) (Snapshot, error) {
 	if prov.QuotaAccessToken == nil || *prov.QuotaAccessToken == "" ||
 		prov.QuotaRefreshToken == nil || *prov.QuotaRefreshToken == "" {
 		return Snapshot{}, fmt.Errorf("quota_access_token / quota_refresh_token 未配置")
@@ -150,32 +149,23 @@ func (p chatGPTParser) FetchProvider(ctx context.Context, f *Fetcher, prov model
 		return Snapshot{}, fmt.Errorf("quota_url 未配置")
 	}
 
-	// Serialize against concurrent refreshes of the same provider (background
-	// refresher + manual refresh) so a rotated refresh token isn't clobbered.
-	unlock := f.lockProvider(prov.ID)
-	defer unlock()
-
-	accessToken := *prov.QuotaAccessToken
-	refreshToken := *prov.QuotaRefreshToken
-
 	// Proactive refresh when the JWT is about to expire.
-	if exp, ok := chatGPTTokenExp(accessToken); ok && time.Until(exp) < chatGPTRefreshMargin {
-		var err error
-		if accessToken, refreshToken, err = p.refreshTokens(ctx, f, prov.ID, refreshToken); err != nil {
+	if exp, ok := chatGPTTokenExp(*prov.QuotaAccessToken); ok && time.Until(exp) < chatGPTRefreshMargin {
+		if err := p.refreshTokens(ctx, f, prov); err != nil {
 			return Snapshot{}, err
 		}
 	}
 
-	body, status, err := p.fetchUsage(ctx, f, *prov.QuotaURL, accessToken, prov.QuotaAccountID)
+	body, status, err := p.fetchUsage(ctx, f, *prov.QuotaURL, *prov.QuotaAccessToken, prov.QuotaAccountID)
 	if err != nil {
 		return Snapshot{}, err
 	}
 	// Expired-but-not-detected token: refresh once and retry.
 	if status == http.StatusUnauthorized {
-		if accessToken, refreshToken, err = p.refreshTokens(ctx, f, prov.ID, refreshToken); err != nil {
+		if err := p.refreshTokens(ctx, f, prov); err != nil {
 			return Snapshot{}, err
 		}
-		body, status, err = p.fetchUsage(ctx, f, *prov.QuotaURL, accessToken, prov.QuotaAccountID)
+		body, status, err = p.fetchUsage(ctx, f, *prov.QuotaURL, *prov.QuotaAccessToken, prov.QuotaAccountID)
 		if err != nil {
 			return Snapshot{}, err
 		}
@@ -211,46 +201,52 @@ func (p chatGPTParser) fetchUsage(ctx context.Context, f *Fetcher, url, accessTo
 // refreshTokens exchanges the refresh token for a new access token at
 // auth.openai.com (same flow as Codex CLI) and persists the result. The
 // upstream may rotate the refresh token; when it doesn't, the old one stays.
-func (p chatGPTParser) refreshTokens(ctx context.Context, f *Fetcher, providerID int, refreshToken string) (string, string, error) {
+func (p chatGPTParser) refreshTokens(ctx context.Context, f *Fetcher, prov *models.Provider) error {
+	refreshToken := *prov.QuotaRefreshToken
 	reqBody, err := json.Marshal(map[string]string{
 		"client_id":     chatGPTClientID,
 		"grant_type":    "refresh_token",
 		"refresh_token": refreshToken,
 	})
 	if err != nil {
-		return "", "", fmt.Errorf("marshal refresh request: %w", err)
+		return fmt.Errorf("marshal refresh request: %w", err)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, chatGPTRefreshURL, strings.NewReader(string(reqBody)))
 	if err != nil {
-		return "", "", fmt.Errorf("build refresh request: %w", err)
+		return fmt.Errorf("build refresh request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := f.HTTP.Do(req)
 	if err != nil {
-		return "", "", fmt.Errorf("refresh http: %w", err)
+		return fmt.Errorf("refresh http: %w", err)
 	}
 	defer resp.Body.Close()
 	body, err := readAllLimited(resp.Body, 1<<20)
 	if err != nil {
-		return "", "", fmt.Errorf("read refresh body: %w", err)
+		return fmt.Errorf("read refresh body: %w", err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", "", fmt.Errorf("token refresh failed (status %d)，请重新粘贴 auth.json 里的 token", resp.StatusCode)
+		return fmt.Errorf("token refresh failed (status %d)，请重新粘贴 auth.json 里的 token", resp.StatusCode)
 	}
 	var rr chatGPTRefreshResponse
 	if err := json.Unmarshal(body, &rr); err != nil {
-		return "", "", fmt.Errorf("refresh: invalid json: %w", err)
+		return fmt.Errorf("refresh: invalid json: %w", err)
 	}
 	if rr.AccessToken == "" {
-		return "", "", fmt.Errorf("token refresh returned no access_token")
+		return fmt.Errorf("token refresh returned no access_token")
 	}
 	if rr.RefreshToken != "" {
 		refreshToken = rr.RefreshToken
 	}
-	if err := db.UpdateProviderQuotaTokens(ctx, providerID, rr.AccessToken, refreshToken); err != nil {
-		return "", "", fmt.Errorf("persist refreshed tokens: %w", err)
+	// Once upstream rotates the token, a disconnected client must not
+	// abort its persistence. Bound the detached write.
+	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := f.saveTokens(saveCtx, *prov, rr.AccessToken, refreshToken); err != nil {
+		return fmt.Errorf("保存新配额令牌失败，配置可能已更改，请刷新后重试")
 	}
-	return rr.AccessToken, refreshToken, nil
+	prov.QuotaAccessToken, prov.QuotaRefreshToken = &rr.AccessToken, &refreshToken
+	return nil
 }
 
 // chatGPTTokenExp extracts the exp claim from a JWT without verifying the

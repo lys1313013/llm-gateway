@@ -3,6 +3,7 @@ package quota
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -17,13 +18,15 @@ import (
 // over the whole request — for formats whose upstream needs more than a
 // static "Authorization: Bearer <api_key>" (e.g. refreshable OAuth tokens).
 type ProviderFetcher interface {
-	FetchProvider(ctx context.Context, f *Fetcher, p models.Provider) (Snapshot, error)
+	FetchProvider(ctx context.Context, f *Fetcher, p *models.Provider) (Snapshot, error)
 }
 
 // Fetcher owns the quota cache and the HTTP client used to talk to upstreams.
 type Fetcher struct {
-	Cache *Cache
-	HTTP  *http.Client
+	Cache        *Cache
+	HTTP         *http.Client
+	loadProvider func(context.Context, int) (*models.Provider, error)
+	saveTokens   func(context.Context, models.Provider, string, string) error
 
 	// providerLocks serializes per-provider fetches so concurrent refresh
 	// passes don't clobber rotated tokens (see chatGPTParser.FetchProvider).
@@ -32,11 +35,15 @@ type Fetcher struct {
 
 func NewFetcher() *Fetcher {
 	return &Fetcher{
-		Cache: NewCache(),
+		Cache:        NewCache(),
+		loadProvider: db.GetProvider,
+		saveTokens:   db.UpdateProviderQuotaTokens,
 		// Transport 为 nil 时用 DefaultTransport，会读取 HTTP_PROXY/
 		// HTTPS_PROXY 环境变量——chatgpt.com 这类被墙的上游需要给进程
 		// 配代理 env。
-		HTTP: &http.Client{Timeout: 8 * time.Second},
+		HTTP: &http.Client{Timeout: 8 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}},
 	}
 }
 
@@ -71,20 +78,23 @@ func HasConfig(p models.Provider) bool {
 	return hasQuotaURL(p) || (UsesOpenAIBilling(p) && p.OpenAIAdminAPIKey != nil && *p.OpenAIAdminAPIKey != "")
 }
 
-// Cached returns a snapshot only while the OpenAI credential that produced it is current.
+// Cached returns a snapshot only while the quota configuration that produced it is current.
 func (f *Fetcher) Cached(p models.Provider) (Snapshot, bool) {
 	snap, ok := f.Cache.Get(p.ID)
-	if !ok || snap.openAIKeyDigest != openAIKeyDigest(p) {
+	if !ok || snap.configDigest != configDigest(p) {
 		return Snapshot{}, false
 	}
 	return snap, true
 }
 
-func openAIKeyDigest(p models.Provider) [sha256.Size]byte {
-	if UsesOpenAIBilling(p) && p.OpenAIAdminAPIKey != nil && *p.OpenAIAdminAPIKey != "" {
-		return sha256.Sum256([]byte(*p.OpenAIAdminAPIKey))
+func configDigest(p models.Provider) [sha256.Size]byte {
+	// Use structured encoding so distinct fields cannot concatenate to the same input.
+	fields := []*string{p.QuotaURL, p.QuotaFormat, p.APIKey, p.QuotaAccountID, p.QuotaAccessToken, p.QuotaRefreshToken}
+	if UsesOpenAIBilling(p) {
+		fields = []*string{p.OpenAIAdminAPIKey}
 	}
-	return [sha256.Size]byte{}
+	b, _ := json.Marshal(fields)
+	return sha256.Sum256(b)
 }
 
 // RefreshOne fetches and caches quota for a single provider. Used both by the
@@ -101,29 +111,34 @@ func (f *Fetcher) RefreshOne(ctx context.Context, p models.Provider) {
 		return
 	}
 	if p.QuotaFormat == nil {
-		slog.Warn("quota: provider has quota_url but no format", "id", p.ID, "name", p.Name)
+		f.cacheRefresh(p, Snapshot{}, fmt.Errorf("未配置配额格式"))
 		return
 	}
 	parser := Lookup(*p.QuotaFormat)
 	if parser == nil {
-		slog.Warn("quota: unknown format, skipping", "id", p.ID, "format", *p.QuotaFormat)
+		f.cacheRefresh(p, Snapshot{}, fmt.Errorf("不支持的配额格式"))
 		return
 	}
 
 	// Formats with their own credential lifecycle (e.g. chatgpt) manage the
 	// whole request themselves and don't need api_key.
 	if pf, ok := parser.(ProviderFetcher); ok {
-		snap, err := pf.FetchProvider(ctx, f, p)
+		unlock := f.lockProvider(p.ID)
+		defer unlock()
+		// The queued snapshot may predate a rotation or an edit.
+		current, err := f.loadProvider(ctx, p.ID)
+		if err != nil || current == nil || !hasQuotaURL(*current) || current.QuotaFormat == nil || *current.QuotaFormat != *p.QuotaFormat {
+			f.cacheRefresh(p, Snapshot{}, fmt.Errorf("产商配置已更改或不可用，请刷新后重试"))
+			return
+		}
+		p = *current
+		snap, err := pf.FetchProvider(ctx, f, &p)
 		f.cacheRefresh(p, snap, err)
 		return
 	}
 
 	if p.APIKey == nil || *p.APIKey == "" {
-		f.Cache.Set(p.ID, Snapshot{
-			DisplayType: "",
-			LastError:   "api_key 未配置",
-			FetchedAt:   time.Now(),
-		})
+		f.cacheRefresh(p, Snapshot{}, fmt.Errorf("api_key 未配置"))
 		return
 	}
 
@@ -141,7 +156,7 @@ func (f *Fetcher) cacheRefresh(p models.Provider, snap Snapshot, err error) {
 	} else {
 		slog.Info("quota: refreshed", "id", p.ID, "name", p.Name, "type", snap.DisplayType)
 	}
-	snap.openAIKeyDigest = openAIKeyDigest(p)
+	snap.configDigest = configDigest(p)
 	f.Cache.Set(p.ID, snap)
 }
 

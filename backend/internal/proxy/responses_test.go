@@ -15,31 +15,33 @@ func TestAggregateResponsesStreamPreservesTerminalOutput(t *testing.T) {
 		strings.Repeat("a", 1024*1024) + `"}]},` +
 		`{"type":"function_call","call_id":"call_1","name":"lookup","arguments":"{}"}],` +
 		`"usage":{"input_tokens":5,"output_tokens":10}}`
-	stream := responsesStreamer{pending: []byte("event: response.completed\r\n" +
-		`data: {"response":` + responseJSON + "}\r\n\r\n")}
+	stream := newCapture("responses")
+	stream.decoder.feed([]byte("event: response.completed\r\n" +
+		`data: {"response":` + responseJSON + "}\r\n\r\n"))
 	var want map[string]any
 	if err := json.Unmarshal([]byte(responseJSON), &want); err != nil {
 		t.Fatal(err)
 	}
-	if got := aggregateResponsesStream(stream.collectEvents()); !reflect.DeepEqual(got, want) {
+	if got, _ := stream.finish(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("terminal response was not preserved: id = %v, status = %v", got["id"], got["status"])
 	}
 }
 
 func TestAggregateResponsesStreamFallsBackToDeltas(t *testing.T) {
-	stream := responsesStreamer{pending: []byte(`data: {"type":"response.output_text.delta","delta":"partial "}
+	stream := newCapture("responses")
+	stream.decoder.feed([]byte(`data: {"type":"response.output_text.delta","delta":"partial "}
 
 data: {"type":"response.output_text.delta","delta":"reply"}
 
 data: {"type":"response.incomplete","response":{"output":[],"usage":{"output_tokens":2}}}
 
-`)}
+`))
 	want := map[string]any{
 		"role":    "assistant",
 		"content": "partial reply",
 		"usage":   map[string]any{"output_tokens": float64(2)},
 	}
-	if got := aggregateResponsesStream(stream.collectEvents()); !reflect.DeepEqual(got, want) {
+	if got, _ := stream.finish(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("response = %#v, want %#v", got, want)
 	}
 }

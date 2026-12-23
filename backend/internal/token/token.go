@@ -5,8 +5,16 @@
 package token
 
 import (
+	"bufio"
+	"crypto/sha1"
+	"encoding/base64"
 	"encoding/json"
-	"log/slog"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 
 	tiktoken "github.com/pkoukk/tiktoken-go"
@@ -14,31 +22,96 @@ import (
 	"github.com/lys1313013/llm-gateway/backend/internal/models"
 )
 
-var (
-	cacheMu sync.RWMutex
-	cache   = map[string]*tiktoken.Tiktoken{}
-)
+// The library's default loader downloads missing vocabularies synchronously.
+// Only use pre-populated local cache files, even on the first request.
+type localBPELoader struct{}
 
-func getEncoder(model string) *tiktoken.Tiktoken {
-	cacheMu.RLock()
-	if enc, ok := cache[model]; ok {
-		cacheMu.RUnlock()
-		return enc
+func init() {
+	tiktoken.SetBpeLoader(localBPELoader{})
+}
+
+func (localBPELoader) LoadTiktokenBpe(source string) (map[string]int, error) {
+	dir := strings.TrimSpace(os.Getenv("TIKTOKEN_CACHE_DIR"))
+	if dir == "" {
+		dir = strings.TrimSpace(os.Getenv("DATA_GYM_CACHE_DIR"))
 	}
-	cacheMu.RUnlock()
-
-	enc, err := tiktoken.EncodingForModel(model)
+	if dir == "" {
+		dir = filepath.Join(os.TempDir(), "data-gym-cache")
+	}
+	// SHA-1 is the cache filename convention used by tiktoken-go.
+	path := filepath.Join(dir, fmt.Sprintf("%x", sha1.Sum([]byte(source))))
+	info, err := os.Stat(path)
 	if err != nil {
-		enc, err = tiktoken.GetEncoding("cl100k_base")
-		if err != nil {
-			slog.Error("tiktoken GetEncoding cl100k_base failed", "err", err)
-			return nil
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > 16<<20 {
+		return nil, errors.New("invalid tiktoken cache file")
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	ranks := make(map[string]int)
+	scanner := bufio.NewScanner(file)
+	for scanner.Scan() {
+		line := scanner.Text()
+		if line == "" {
+			continue
+		}
+		key, value, _ := strings.Cut(line, " ")
+		token, err := base64.StdEncoding.DecodeString(key)
+		if err != nil || len(token) == 0 {
+			return nil, errors.New("invalid cached BPE token")
+		}
+		rank, err := strconv.Atoi(value)
+		if err != nil || rank < 0 {
+			return nil, errors.New("invalid cached BPE rank")
+		}
+		ranks[string(token)] = rank
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, err
+	}
+	for i := range 256 {
+		if _, ok := ranks[string([]byte{byte(i)})]; !ok {
+			return nil, errors.New("incomplete cached BPE vocabulary")
 		}
 	}
-	cacheMu.Lock()
-	cache[model] = enc
-	cacheMu.Unlock()
-	return enc
+	return ranks, nil
+}
+
+// Cache both hits and misses per encoding, not per arbitrary model alias.
+// A process restart picks up any vocabularies installed after first use.
+var encoders sync.Map
+
+func cachedEncoder(name string) *tiktoken.Tiktoken {
+	load, ok := encoders.Load(name)
+	if !ok {
+		load, _ = encoders.LoadOrStore(name, sync.OnceValue(func() *tiktoken.Tiktoken {
+			enc, _ := tiktoken.GetEncoding(name)
+			return enc
+		}))
+	}
+	return load.(func() *tiktoken.Tiktoken)()
+}
+
+func getEncoder(model string) *tiktoken.Tiktoken {
+	name := tiktoken.MODEL_TO_ENCODING[model]
+	if name == "" {
+		for prefix, encoding := range tiktoken.MODEL_PREFIX_TO_ENCODING {
+			if strings.HasPrefix(model, prefix) {
+				name = encoding
+				break
+			}
+		}
+	}
+	if name != "" && name != tiktoken.MODEL_CL100K_BASE {
+		if enc := cachedEncoder(name); enc != nil {
+			return enc
+		}
+	}
+	return cachedEncoder(tiktoken.MODEL_CL100K_BASE)
 }
 
 // EstimateTokens returns the BPE token count for text under the given model.
@@ -50,22 +123,15 @@ func EstimateTokens(text, model string) int {
 	}
 	enc := getEncoder(model)
 	if enc == nil {
-		return max1(len(text) / 3)
+		return max(1, len(text)/3)
 	}
-	return len(enc.Encode(text, nil, nil))
+	return len(enc.EncodeOrdinary(text))
 }
 
 // EstimateAnthropicTokens uses cl100k_base as an approximation (the Python
 // backend does the same).
 func EstimateAnthropicTokens(text string) int {
 	return EstimateTokens(text, "cl100k_base")
-}
-
-func max1(n int) int {
-	if n < 1 {
-		return 1
-	}
-	return n
 }
 
 // ---------------------------------------------------------------------------
@@ -132,207 +198,120 @@ func asInt(v any) int {
 // Estimate from request/response when the upstream omits usage
 // ---------------------------------------------------------------------------
 
-// CalculateOpenAIUsage estimates prompt + completion tokens for an OpenAI
-// chat request/response when the upstream didn't return a usage block.
+// CalculateOpenAIUsage estimates Chat Completions and Responses usage.
 func CalculateOpenAIUsage(requestData, responseData any) models.NormalizedUsage {
-	model := "gpt-3.5-turbo"
-	if reqMap, ok := requestData.(map[string]any); ok {
-		if m, ok2 := reqMap["model"].(string); ok2 && m != "" {
-			model = m
-		}
-	}
+	req, _ := requestData.(map[string]any)
+	model, _ := req["model"].(string)
+	return estimateUsage(model, flattenOpenAIPrompt(req), flattenOpenAICompletion(responseData))
+}
 
-	prompt := flattenOpenAIPrompt(requestData)
-	promptTok := EstimateTokens(prompt, model)
-
-	completion := flattenOpenAICompletion(responseData)
-	completionTok := EstimateTokens(completion, model)
-
+func estimateUsage(model, prompt, completion string) models.NormalizedUsage {
+	in := EstimateTokens(prompt, model)
+	out := EstimateTokens(completion, model)
 	return models.NormalizedUsage{
-		PromptTokens:     promptTok,
-		CompletionTokens: completionTok,
-		TotalTokens:      promptTok + completionTok,
+		PromptTokens:     in,
+		CompletionTokens: out,
+		TotalTokens:      in + out,
+	}
+}
+
+// tokenText collects visible text and tool payloads across all three APIs.
+// Separate adjacent parts so a word cannot merge across message boundaries.
+type tokenText struct{ strings.Builder }
+
+func (b *tokenText) text(value any) {
+	if s, ok := value.(string); ok && s != "" {
+		if b.Len() > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(s)
+	}
+}
+
+func (b *tokenText) json(value any) {
+	if value != nil {
+		data, _ := json.Marshal(value)
+		b.text(string(data))
+	}
+}
+
+func (b *tokenText) content(value any) {
+	switch v := value.(type) {
+	case string:
+		b.text(v)
+	case []any:
+		for _, part := range v {
+			b.content(part)
+		}
+	case map[string]any:
+		typ, _ := v["type"].(string)
+		switch typ {
+		case "image", "image_url", "input_image", "input_audio", "audio", "file", "input_file", "document":
+			// Media cost depends on the upstream model. Count a placeholder
+			// instead of treating a URL or base64 data as natural language.
+			b.text("<" + typ + ">")
+		case "function_call", "custom_tool_call":
+			b.json(v)
+		case "function_call_output", "custom_tool_call_output":
+			b.content(v["output"])
+		case "tool_use", "server_tool_use":
+			b.text(v["name"])
+			b.json(v["input"])
+		case "reasoning":
+			b.content(v["summary"])
+			b.content(v["content"])
+		default:
+			// Messages, text/refusal/thinking blocks and nested tool results.
+			b.text(v["text"])
+			b.text(v["refusal"])
+			b.text(v["thinking"])
+			b.text(v["reasoning_content"])
+			b.content(v["content"])
+			b.json(v["tool_calls"])
+			b.json(v["function_call"])
+		}
 	}
 }
 
 func flattenOpenAIPrompt(req any) string {
-	var b []byte
-	if m, ok := req.(map[string]any); ok {
-		if msgs, ok := m["messages"].([]any); ok {
-			for _, raw := range msgs {
-				msg, ok := raw.(map[string]any)
-				if !ok {
-					continue
-				}
-				if s, ok := msg["content"].(string); ok {
-					b = append(b, s...)
-				} else if arr, ok := msg["content"].([]any); ok {
-					for _, blk := range arr {
-						if bm, ok := blk.(map[string]any); ok {
-							if bm["type"] == "text" {
-								if s, ok := bm["text"].(string); ok {
-									b = append(b, s...)
-								}
-							}
-						}
-					}
-				}
-				if rc, ok := msg["reasoning_content"].(string); ok && rc != "" {
-					b = append(b, rc...)
-				}
-			}
-		}
-		if tools, ok := m["tools"]; ok {
-			tb, _ := json.Marshal(tools)
-			b = append(b, tb...)
-		}
-	}
-	return string(b)
+	m, _ := req.(map[string]any)
+	var b tokenText
+	b.content(m["instructions"])
+	b.content(m["input"])
+	b.content(m["messages"])
+	b.json(m["tools"])
+	b.json(m["functions"])
+	return b.String()
 }
 
 func flattenOpenAICompletion(resp any) string {
-	var b []byte
-	m, ok := resp.(map[string]any)
-	if !ok {
-		return ""
-	}
-	// flat-aggregated streaming response
-	if s, ok := m["content"].(string); ok {
-		b = append(b, s...)
-	}
-	if s, ok := m["reasoning_content"].(string); ok {
-		b = append(b, s...)
-	}
-	if tc, ok := m["tool_calls"]; ok && tc != nil {
-		tb, _ := json.Marshal(tc)
-		b = append(b, tb...)
-	}
-	if fc, ok := m["function_call"]; ok && fc != nil {
-		fb, _ := json.Marshal(fc)
-		b = append(b, fb...)
-	}
-	// Responses API output, including the response object from a terminal SSE event.
-	if output, ok := m["output"].([]any); ok {
-		for _, raw := range output {
-			item, _ := raw.(map[string]any)
-			switch item["type"] {
-			case "message":
-				content, _ := item["content"].([]any)
-				for _, rawPart := range content {
-					part, _ := rawPart.(map[string]any)
-					text, _ := part["text"].(string)
-					refusal, _ := part["refusal"].(string)
-					b = append(b, text...)
-					b = append(b, refusal...)
-				}
-			case "function_call", "custom_tool_call":
-				call, _ := json.Marshal(item)
-				b = append(b, call...)
-			}
-		}
-	}
-	// standard Chat Completions response
-	if choices, ok := m["choices"].([]any); ok && len(choices) > 0 {
-		if choice, ok := choices[0].(map[string]any); ok {
+	m, _ := resp.(map[string]any)
+	var b tokenText
+	if output, ok := m["output"].([]any); ok && len(output) > 0 {
+		b.content(output)
+	} else if choices, ok := m["choices"].([]any); ok && len(choices) > 0 {
+		for _, raw := range choices {
+			choice, _ := raw.(map[string]any)
 			if msg, ok := choice["message"].(map[string]any); ok {
-				if s, ok := msg["content"].(string); ok {
-					b = append(b, s...)
-				}
-				if s, ok := msg["reasoning_content"].(string); ok {
-					b = append(b, s...)
-				}
-				if tc, ok := msg["tool_calls"]; ok && tc != nil {
-					tb, _ := json.Marshal(tc)
-					b = append(b, tb...)
-				}
-				if fc, ok := msg["function_call"]; ok && fc != nil {
-					fb, _ := json.Marshal(fc)
-					b = append(b, fb...)
-				}
-			} else if text, ok := choice["text"].(string); ok {
-				b = append(b, text...)
+				b.content(msg)
+			} else {
+				b.text(choice["text"])
 			}
 		}
+	} else {
+		// Stream aggregated from deltas, without a terminal response object.
+		b.content(m)
 	}
-	return string(b)
+	return b.String()
 }
 
-// CalculateAnthropicUsage estimates input/output tokens for an Anthropic
-// Messages request/response when the upstream didn't return a usage block.
+// CalculateAnthropicUsage estimates Messages usage, including nested tool results.
 func CalculateAnthropicUsage(requestData, responseData any) models.NormalizedUsage {
-	var b []byte
-	if m, ok := requestData.(map[string]any); ok {
-		// system can be a string or array of content blocks
-		switch s := m["system"].(type) {
-		case string:
-			b = append(b, s...)
-		case []any:
-			for _, blk := range s {
-				if bm, ok := blk.(map[string]any); ok {
-					if t, ok := bm["text"].(string); ok {
-						b = append(b, t...)
-					}
-				}
-			}
-		}
-		if msgs, ok := m["messages"].([]any); ok {
-			for _, raw := range msgs {
-				msg, ok := raw.(map[string]any)
-				if !ok {
-					continue
-				}
-				switch c := msg["content"].(type) {
-				case string:
-					b = append(b, c...)
-				case []any:
-					for _, blk := range c {
-						if bm, ok := blk.(map[string]any); ok {
-							if bm["type"] == "text" {
-								if t, ok := bm["text"].(string); ok {
-									b = append(b, t...)
-								}
-							}
-						}
-					}
-				}
-			}
-		}
-		if tools, ok := m["tools"]; ok {
-			tb, _ := json.Marshal(tools)
-			b = append(b, tb...)
-		}
-	}
-	in := EstimateAnthropicTokens(string(b))
-
-	var out []byte
-	if m, ok := responseData.(map[string]any); ok {
-		if blocks, ok := m["content"].([]any); ok {
-			for _, raw := range blocks {
-				blk, ok := raw.(map[string]any)
-				if !ok {
-					continue
-				}
-				switch blk["type"] {
-				case "text":
-					if s, ok := blk["text"].(string); ok {
-						out = append(out, s...)
-					}
-				case "tool_use":
-					tb, _ := json.Marshal(blk["input"])
-					out = append(out, tb...)
-				case "thinking":
-					if s, ok := blk["thinking"].(string); ok {
-						out = append(out, s...)
-					}
-				}
-			}
-		}
-	}
-	outTok := EstimateAnthropicTokens(string(out))
-
-	return models.NormalizedUsage{
-		PromptTokens:     in,
-		CompletionTokens: outTok,
-		TotalTokens:      in + outTok,
-	}
+	req, _ := requestData.(map[string]any)
+	var prompt, completion tokenText
+	prompt.content(req["system"])
+	prompt.content(req["messages"])
+	prompt.json(req["tools"])
+	completion.content(responseData)
+	return estimateUsage(tiktoken.MODEL_CL100K_BASE, prompt.String(), completion.String())
 }

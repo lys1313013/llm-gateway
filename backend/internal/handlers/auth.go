@@ -3,6 +3,7 @@ package handlers
 import (
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -10,7 +11,6 @@ import (
 	"github.com/lys1313013/llm-gateway/backend/internal/auth"
 	"github.com/lys1313013/llm-gateway/backend/internal/db"
 	"github.com/lys1313013/llm-gateway/backend/internal/middleware"
-	"github.com/lys1313013/llm-gateway/backend/internal/models"
 )
 
 // ---------------------------------------------------------------------------
@@ -170,7 +170,11 @@ func UpdateUserRole(c *gin.Context) {
 		return
 	}
 	uid := c.GetInt(middleware.CtxUserID)
-	targetID, _ := parseIntParam(c, "user_id")
+	targetID, err := parseIntParam(c, "user_id")
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "无效的用户 ID"})
+		return
+	}
 	if targetID == uid {
 		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "不能修改自己的角色"})
 		return
@@ -206,21 +210,10 @@ func ListUsers(c *gin.Context) {
 	if c.IsAborted() {
 		return
 	}
-	xs, err := db.GetUsers(c.Request.Context())
+	xs, err := db.GetUsers(c.Request.Context(), c.GetInt(middleware.CtxUserID))
 	if err != nil {
 		serverError(c, err)
 		return
-	}
-	// role=2（管理员）只能看到自己团队的成员
-	if middleware.GetUserRole(c) == 2 {
-		adminTeamID := middleware.GetTeamID(c)
-		filtered := make([]models.User, 0)
-		for _, u := range xs {
-			if adminTeamID != nil && u.TeamID != nil && *u.TeamID == *adminTeamID {
-				filtered = append(filtered, u)
-			}
-		}
-		xs = filtered
 	}
 	ok(c, xs)
 }
@@ -231,38 +224,21 @@ func RemoveUser(c *gin.Context) {
 		return
 	}
 	uid := c.GetInt(middleware.CtxUserID)
-	id, _ := parseIntParam(c, "user_id")
+	id, err := parseIntParam(c, "user_id")
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "无效的用户 ID"})
+		return
+	}
 	if id == uid {
 		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "不能删除自己"})
 		return
 	}
-	target, err := db.GetUserByID(c.Request.Context(), id)
+	err = db.DeleteUser(c.Request.Context(), uid, id)
+	if errors.Is(err, db.ErrNotFound) {
+		forbidden(c, "用户不存在或无权删除该用户")
+		return
+	}
 	if err != nil {
-		serverError(c, err)
-		return
-	}
-	if target == nil {
-		c.JSON(http.StatusNotFound, gin.H{"success": false, "message": "用户不存在"})
-		return
-	}
-	if target.Role <= 1 {
-		c.JSON(http.StatusForbidden, gin.H{"success": false, "message": "不能删除超级管理员"})
-		return
-	}
-	currentUser, _ := db.GetUserByID(c.Request.Context(), uid)
-	if currentUser != nil && currentUser.Role >= target.Role {
-		c.JSON(http.StatusForbidden, gin.H{"success": false, "message": "不能越级操作"})
-		return
-	}
-	// role=2（管理员）只能删除自己团队的成员
-	if middleware.GetUserRole(c) == 2 {
-		adminTeamID := middleware.GetTeamID(c)
-		if adminTeamID == nil || target.TeamID == nil || *target.TeamID != *adminTeamID {
-			c.JSON(http.StatusForbidden, gin.H{"success": false, "message": "只能删除自己团队的成员"})
-			return
-		}
-	}
-	if err := db.DeleteUser(c.Request.Context(), id); err != nil {
 		serverError(c, err)
 		return
 	}
@@ -285,10 +261,16 @@ func ListAPIKeys(c *gin.Context) {
 
 func CreateAPIKey(c *gin.Context) {
 	uid := c.GetInt(middleware.CtxUserID)
-	var in struct {
+	var in *struct {
 		Name string `json:"name"`
 	}
-	_ = bindJSON(c, &in) // body optional
+	if !bindJSON(c, &in) {
+		return
+	}
+	if in == nil {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "请求体必须是 JSON 对象"})
+		return
+	}
 	name := strings.TrimSpace(in.Name)
 	if name == "" {
 		name = "default"
@@ -303,83 +285,87 @@ func CreateAPIKey(c *gin.Context) {
 		UserID:    uid,
 		KeyHash:   hash,
 		KeyPrefix: prefix,
-		KeyValue:  &fullKey,
 		Name:      name,
 	})
 	if err != nil {
 		serverError(c, err)
 		return
 	}
+	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusCreated, gin.H{
 		"success": true,
 		"data": gin.H{
-			"id":          rec.ID,
-			"user_id":     rec.UserID,
-			"name":        rec.Name,
-			"key_prefix":  rec.KeyPrefix,
-			"is_active":   rec.IsActive,
-			"created_at":  rec.CreatedAt,
+			"id":           rec.ID,
+			"user_id":      rec.UserID,
+			"name":         rec.Name,
+			"key_prefix":   rec.KeyPrefix,
+			"is_active":    rec.IsActive,
+			"created_at":   rec.CreatedAt,
 			"last_used_at": rec.LastUsedAt,
-			"key":         fullKey,
+			"key":          fullKey,
 		},
 	})
 }
 
-func DeleteAPIKey(c *gin.Context) {
-	uid := c.GetInt(middleware.CtxUserID)
-	id, _ := parseIntParam(c, "key_id")
-	// Verify ownership before delete
-	keys, _ := db.GetAPIKeysByUser(c.Request.Context(), uid)
-	owned := false
-	for _, k := range keys {
-		if k.ID == id {
-			owned = true
-			break
-		}
+func apiKeyID(c *gin.Context) (int, bool) {
+	id, err := parseIntParam(c, "key_id")
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "无效的 API Key ID"})
 	}
-	if !owned {
-		c.JSON(http.StatusForbidden, gin.H{"success": false, "message": "无权操作该 API Key"})
+	return id, err == nil
+}
+
+func apiKeyMutationFailed(c *gin.Context, err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, db.ErrNotFound) {
+		forbidden(c, "无权操作该 API Key")
+	} else {
+		serverError(c, err)
+	}
+	return true
+}
+
+func DeleteAPIKey(c *gin.Context) {
+	id, valid := apiKeyID(c)
+	if !valid {
 		return
 	}
-	if err := db.DeleteAPIKey(c.Request.Context(), id); err != nil {
-		serverError(c, err)
+	err := db.DeleteAPIKey(c.Request.Context(), c.GetInt(middleware.CtxUserID), id)
+	if apiKeyMutationFailed(c, err) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"success": true, "message": "API Key 已删除"})
 }
 
 func ToggleAPIKey(c *gin.Context) {
-	uid := c.GetInt(middleware.CtxUserID)
-	id, _ := parseIntParam(c, "key_id")
+	id, valid := apiKeyID(c)
+	if !valid {
+		return
+	}
 	var in struct {
-		IsActive bool `json:"is_active"`
+		IsActive *bool `json:"is_active"`
 	}
 	if !bindJSON(c, &in) {
 		return
 	}
-	keys, _ := db.GetAPIKeysByUser(c.Request.Context(), uid)
-	owned := false
-	for _, k := range keys {
-		if k.ID == id {
-			owned = true
-			break
-		}
-	}
-	if !owned {
-		c.JSON(http.StatusForbidden, gin.H{"success": false, "message": "无权操作该 API Key"})
+	if in.IsActive == nil {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "is_active 必须为布尔值"})
 		return
 	}
-	rec, err := db.ToggleAPIKey(c.Request.Context(), id, in.IsActive)
-	if err != nil {
-		serverError(c, err)
+	rec, err := db.ToggleAPIKey(c.Request.Context(), c.GetInt(middleware.CtxUserID), id, *in.IsActive)
+	if apiKeyMutationFailed(c, err) {
 		return
 	}
 	ok(c, rec)
 }
 
 func UpdateAPIKey(c *gin.Context) {
-	uid := c.GetInt(middleware.CtxUserID)
-	id, _ := parseIntParam(c, "key_id")
+	id, valid := apiKeyID(c)
+	if !valid {
+		return
+	}
 	var in struct {
 		Name string `json:"name"`
 	}
@@ -387,29 +373,12 @@ func UpdateAPIKey(c *gin.Context) {
 		return
 	}
 	name := strings.TrimSpace(in.Name)
-	if name == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "名称不能为空"})
+	if name == "" || len(name) > 100 {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "名称长度需在 1-100 之间"})
 		return
 	}
-	if len(name) > 100 {
-		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "名称长度不能超过 100"})
-		return
-	}
-	keys, _ := db.GetAPIKeysByUser(c.Request.Context(), uid)
-	owned := false
-	for _, k := range keys {
-		if k.ID == id {
-			owned = true
-			break
-		}
-	}
-	if !owned {
-		c.JSON(http.StatusForbidden, gin.H{"success": false, "message": "无权操作该 API Key"})
-		return
-	}
-	rec, err := db.UpdateAPIKeyName(c.Request.Context(), id, name)
-	if err != nil {
-		serverError(c, err)
+	rec, err := db.UpdateAPIKeyName(c.Request.Context(), c.GetInt(middleware.CtxUserID), id, name)
+	if apiKeyMutationFailed(c, err) {
 		return
 	}
 	ok(c, rec)
@@ -430,16 +399,9 @@ func UpdateAPIKey(c *gin.Context) {
 // ---------------------------------------------------------------------------
 
 func parseIntParam(c *gin.Context, name string) (int, error) {
-	raw := c.Param(name)
-	if raw == "" {
-		return 0, errors.New("missing param")
+	n, err := strconv.ParseUint(c.Param(name), 10, 31)
+	if err != nil || n == 0 {
+		return 0, errors.New("expected a positive integer ID")
 	}
-	var n int
-	for _, ch := range raw {
-		if ch < '0' || ch > '9' {
-			return 0, errors.New("not a number")
-		}
-		n = n*10 + int(ch-'0')
-	}
-	return n, nil
+	return int(n), nil
 }

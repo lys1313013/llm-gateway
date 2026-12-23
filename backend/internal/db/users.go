@@ -15,7 +15,7 @@ import (
 
 const userSelectCols = `id, username, password_hash, is_active, role, team_id, created_at, updated_at`
 
-const userWithTeamCols = `u.id, u.username, u.password_hash, u.is_active, u.role, u.team_id, COALESCE(t.name, ''),
+const userWithTeamCols = `u.id, u.username, u.is_active, u.role, u.team_id, COALESCE(t.name, ''),
 	u.created_at, u.updated_at`
 
 func GetUserByUsername(ctx context.Context, username string) (*models.User, error) {
@@ -44,11 +44,13 @@ func GetUserByID(ctx context.Context, id int) (*models.User, error) {
 	return u, nil
 }
 
-func GetUsers(ctx context.Context) ([]models.User, error) {
+func GetUsers(ctx context.Context, actorID int) ([]models.User, error) {
 	rows, err := mustHavePool().Query(ctx,
 		`SELECT `+userWithTeamCols+` FROM users u
+		 JOIN users actor ON actor.id = $1 AND actor.is_active
 		 LEFT JOIN team t ON t.id = u.team_id
-		 ORDER BY u.id`)
+		 WHERE actor.role = 1 OR (actor.role = 2 AND actor.team_id = u.team_id)
+		 ORDER BY u.id`, actorID)
 	if err != nil {
 		return nil, err
 	}
@@ -83,8 +85,15 @@ func UpdateUserPassword(ctx context.Context, id int, passwordHash string) error 
 	return nil
 }
 
-func DeleteUser(ctx context.Context, id int) error {
-	tag, err := mustHavePool().Exec(ctx, `DELETE FROM users WHERE id = $1`, id)
+// DeleteUser enforces caller and target roles in the write itself. Recheck
+// current team membership even if it changed after the JWT was validated.
+func DeleteUser(ctx context.Context, actorID, id int) error {
+	tag, err := mustHavePool().Exec(ctx, `
+        DELETE FROM users AS target USING users AS actor
+         WHERE target.id = $1 AND actor.id = $2 AND actor.is_active
+           AND ((actor.role = 1 AND target.role IN (2, 3))
+             OR (actor.role = 2 AND target.role = 3 AND target.team_id = actor.team_id))`,
+		id, actorID)
 	if err != nil {
 		return err
 	}
@@ -106,6 +115,26 @@ func UpdateUserRole(ctx context.Context, id, role int) error {
 	return nil
 }
 
+// AssignUserTeam checks both the current membership and destination during
+// the update. Only root can transfer or claim a user from another team.
+func AssignUserTeam(ctx context.Context, actorID, userID int, teamID *int) error {
+	tag, err := mustHavePool().Exec(ctx, `
+        UPDATE users AS target SET team_id = $2, updated_at = CURRENT_TIMESTAMP
+          FROM users AS actor
+         WHERE target.id = $1 AND actor.id = $3 AND actor.is_active
+           AND (actor.role = 1 OR
+                (actor.role = 2 AND target.role = 3 AND target.team_id = actor.team_id
+                 AND ($2::int IS NULL OR $2 = actor.team_id)))`, userID, teamID, actorID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// UpdateUserTeam is for trusted fixture setup only; HTTP callers use AssignUserTeam.
 func UpdateUserTeam(ctx context.Context, userID int, teamID *int) error {
 	tag, err := mustHavePool().Exec(ctx,
 		`UPDATE users SET team_id = $2, updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
@@ -163,10 +192,10 @@ func scanUsersWithTeam(rows interface {
 	Scan(dest ...any) error
 	Close()
 }) ([]models.User, error) {
-	var out []models.User
+	out := make([]models.User, 0)
 	for rows.Next() {
 		var u models.User
-		if err := rows.Scan(&u.ID, &u.Username, &u.PasswordHash, &u.IsActive, &u.Role,
+		if err := rows.Scan(&u.ID, &u.Username, &u.IsActive, &u.Role,
 			&u.TeamID, &u.TeamName,
 			&u.CreatedAt, &u.UpdatedAt); err != nil {
 			return nil, fmt.Errorf("scan users with team: %w", err)

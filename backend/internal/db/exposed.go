@@ -92,7 +92,7 @@ type UpdateExposedModelInput struct {
 	TeamID   *int    `json:"team_id,omitempty"`
 }
 
-func UpdateExposedModel(ctx context.Context, id int, in UpdateExposedModelInput) (*models.ExposedModel, error) {
+func UpdateExposedModel(ctx context.Context, id, expectedTeamID int, in UpdateExposedModelInput) (*models.ExposedModel, error) {
 	row := mustHavePool().QueryRow(ctx, `
 		UPDATE exposed_model
 		   SET model_id  = COALESCE($2, model_id),
@@ -100,21 +100,14 @@ func UpdateExposedModel(ctx context.Context, id int, in UpdateExposedModelInput)
 		       is_active = COALESCE($4, is_active),
 		       team_id   = COALESCE($5, team_id),
 		       update_time = CURRENT_TIMESTAMP
-		 WHERE id = $1
+		 WHERE id = $1 AND team_id = $6
 		RETURNING `+exposedSelectCols,
-		id, in.ModelID, in.OwnedBy, in.IsActive, in.TeamID)
-	m, err := scanExposedModel(row)
-	if err != nil {
-		if errors.Is(err, ErrNotFound) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	return m, nil
+		id, in.ModelID, in.OwnedBy, in.IsActive, in.TeamID, expectedTeamID)
+	return scanExposedModel(row)
 }
 
-func DeleteExposedModel(ctx context.Context, id int) error {
-	tag, err := mustHavePool().Exec(ctx, `DELETE FROM exposed_model WHERE id = $1`, id)
+func DeleteExposedModel(ctx context.Context, id, expectedTeamID int) error {
+	tag, err := mustHavePool().Exec(ctx, `DELETE FROM exposed_model WHERE id = $1 AND team_id = $2`, id, expectedTeamID)
 	if err != nil {
 		return err
 	}
@@ -124,7 +117,7 @@ func DeleteExposedModel(ctx context.Context, id int) error {
 	return nil
 }
 
-func UpdateExposedModelTestTime(ctx context.Context, id int, protocol string, status string) (*models.ExposedModel, error) {
+func UpdateExposedModelTestTime(ctx context.Context, id, expectedTeamID int, protocol string, status string) (*models.ExposedModel, error) {
 	timeCol := "last_openai_test_time"
 	statusCol := "last_openai_test_status"
 	if protocol == "anthropic" {
@@ -134,17 +127,10 @@ func UpdateExposedModelTestTime(ctx context.Context, id int, protocol string, st
 	row := mustHavePool().QueryRow(ctx, fmt.Sprintf(`
 		UPDATE exposed_model
 		   SET %s = $2, %s = $3, update_time = CURRENT_TIMESTAMP
-		 WHERE id = $1
+		 WHERE id = $1 AND team_id = $4
 		RETURNING `+exposedSelectCols, timeCol, statusCol),
-		id, time.Now(), status)
-	m, err := scanExposedModel(row)
-	if err != nil {
-		if errors.Is(err, ErrNotFound) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	return m, nil
+		id, time.Now(), status, expectedTeamID)
+	return scanExposedModel(row)
 }
 
 // ---------------------------------------------------------------------------

@@ -4,8 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -45,7 +45,7 @@ func GetProvider(c *gin.Context) {
 	}
 	id, _ := strconv.Atoi(c.Param("id"))
 	p, err := db.GetProvider(c.Request.Context(), id)
-	if errors.Is(err, db.ErrNotFound) || p == nil {
+	if errors.Is(err, db.ErrNotFound) || (err == nil && p == nil) {
 		notFound(c, "Not found")
 		return
 	}
@@ -67,7 +67,8 @@ func CreateProvider(c *gin.Context) {
 	}
 	p, err := db.CreateProvider(c.Request.Context(), in)
 	if err != nil {
-		serverError(c, err)
+		// PostgreSQL diagnostics for writes may include credential values.
+		serverError(c, errors.New("create provider"))
 		return
 	}
 	ok(c, p)
@@ -84,8 +85,15 @@ func UpdateProvider(c *gin.Context) {
 		return
 	}
 	p, err := db.UpdateProvider(c.Request.Context(), id, in)
-	if err != nil {
-		serverError(c, err)
+	switch {
+	case errors.Is(err, db.ErrNotFound):
+		notFound(c, "provider not found")
+		return
+	case errors.Is(err, db.ErrProviderDestination), errors.Is(err, db.ErrProviderInput):
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": err.Error()})
+		return
+	case err != nil:
+		serverError(c, errors.New("update provider"))
 		return
 	}
 	ok(c, p)
@@ -156,7 +164,7 @@ func GetRoute(c *gin.Context) {
 	}
 	id, _ := strconv.Atoi(c.Param("id"))
 	r, err := db.GetRoute(c.Request.Context(), id)
-	if errors.Is(err, db.ErrNotFound) || r == nil {
+	if errors.Is(err, db.ErrNotFound) || (err == nil && r == nil) {
 		notFound(c, "Not found")
 		return
 	}
@@ -171,13 +179,25 @@ func GetRoute(c *gin.Context) {
 	ok(c, r)
 }
 
+func validRouteNumbers(c *gin.Context, timeout, priority *int) bool {
+	if timeout != nil && (*timeout != -1 && *timeout <= 0 || *timeout > math.MaxInt32) {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "超时时间必须为 -1 或 32 位正整数"})
+		return false
+	}
+	if priority != nil && (*priority < math.MinInt32 || *priority > math.MaxInt32) {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "优先级必须为 32 位整数"})
+		return false
+	}
+	return true
+}
+
 func CreateRoute(c *gin.Context) {
 	middleware.RequireAdmin(c)
 	if c.IsAborted() {
 		return
 	}
 	var in db.CreateRouteInput
-	if !bindJSON(c, &in) {
+	if !bindJSON(c, &in) || !validRouteNumbers(c, in.Timeout, in.Priority) {
 		return
 	}
 	teamID, proceed := resolveTargetTeam(c, in.TeamID)
@@ -200,7 +220,7 @@ func UpdateRoute(c *gin.Context) {
 	}
 	id, _ := strconv.Atoi(c.Param("id"))
 	existing, err := db.GetRoute(c.Request.Context(), id)
-	if errors.Is(err, db.ErrNotFound) || existing == nil {
+	if errors.Is(err, db.ErrNotFound) || (err == nil && existing == nil) {
 		notFound(c, "Not found")
 		return
 	}
@@ -213,7 +233,7 @@ func UpdateRoute(c *gin.Context) {
 		return
 	}
 	var in db.UpdateRouteInput
-	if !bindJSON(c, &in) {
+	if !bindJSON(c, &in) || !validRouteNumbers(c, in.Timeout, in.Priority) {
 		return
 	}
 	if middleware.GetUserRole(c) != 1 {
@@ -228,7 +248,12 @@ func UpdateRoute(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "team_id 必须是正整数"})
 		return
 	}
+	in.ExpectedTeamID = &existing.TeamID
 	r, err := db.UpdateRoute(c.Request.Context(), id, in)
+	if errors.Is(err, db.ErrNotFound) {
+		notFound(c, "Not found")
+		return
+	}
 	if err != nil {
 		serverError(c, err)
 		return
@@ -243,7 +268,7 @@ func DeleteRoute(c *gin.Context) {
 	}
 	id, _ := strconv.Atoi(c.Param("id"))
 	r, err := db.GetRoute(c.Request.Context(), id)
-	if errors.Is(err, db.ErrNotFound) || r == nil {
+	if errors.Is(err, db.ErrNotFound) || (err == nil && r == nil) {
 		notFound(c, "Not found")
 		return
 	}
@@ -255,7 +280,10 @@ func DeleteRoute(c *gin.Context) {
 		forbidden(c, "该路由不属于你的团队")
 		return
 	}
-	if err := db.DeleteRoute(c.Request.Context(), id); err != nil {
+	if err := db.DeleteRoute(c.Request.Context(), id, r.TeamID); errors.Is(err, db.ErrNotFound) {
+		notFound(c, "Not found")
+		return
+	} else if err != nil {
 		serverError(c, err)
 		return
 	}
@@ -293,7 +321,7 @@ func GetExposedModel(c *gin.Context) {
 	}
 	id, _ := strconv.Atoi(c.Param("id"))
 	m, err := db.GetExposedModel(c.Request.Context(), id)
-	if errors.Is(err, db.ErrNotFound) || m == nil {
+	if errors.Is(err, db.ErrNotFound) || (err == nil && m == nil) {
 		notFound(c, "Not found")
 		return
 	}
@@ -353,7 +381,7 @@ func UpdateExposedModel(c *gin.Context) {
 	}
 	id, _ := strconv.Atoi(c.Param("id"))
 	existing, err := db.GetExposedModel(c.Request.Context(), id)
-	if errors.Is(err, db.ErrNotFound) || existing == nil {
+	if errors.Is(err, db.ErrNotFound) || (err == nil && existing == nil) {
 		notFound(c, "Not found")
 		return
 	}
@@ -400,7 +428,11 @@ func UpdateExposedModel(c *gin.Context) {
 			}
 		}
 	}
-	m, err := db.UpdateExposedModel(c.Request.Context(), id, in)
+	m, err := db.UpdateExposedModel(c.Request.Context(), id, existing.TeamID, in)
+	if errors.Is(err, db.ErrNotFound) {
+		notFound(c, "Not found")
+		return
+	}
 	if err != nil {
 		serverError(c, err)
 		return
@@ -415,7 +447,7 @@ func DeleteExposedModel(c *gin.Context) {
 	}
 	id, _ := strconv.Atoi(c.Param("id"))
 	m, err := db.GetExposedModel(c.Request.Context(), id)
-	if errors.Is(err, db.ErrNotFound) || m == nil {
+	if errors.Is(err, db.ErrNotFound) || (err == nil && m == nil) {
 		notFound(c, "Not found")
 		return
 	}
@@ -427,7 +459,10 @@ func DeleteExposedModel(c *gin.Context) {
 		forbidden(c, "该模型不属于你的团队")
 		return
 	}
-	if err := db.DeleteExposedModel(c.Request.Context(), id); err != nil {
+	if err := db.DeleteExposedModel(c.Request.Context(), id, m.TeamID); errors.Is(err, db.ErrNotFound) {
+		notFound(c, "Not found")
+		return
+	} else if err != nil {
 		serverError(c, err)
 		return
 	}
@@ -441,7 +476,7 @@ func UpdateExposedModelTestTime(c *gin.Context) {
 	}
 	id, _ := strconv.Atoi(c.Param("id"))
 	existing, err := db.GetExposedModel(c.Request.Context(), id)
-	if errors.Is(err, db.ErrNotFound) || existing == nil {
+	if errors.Is(err, db.ErrNotFound) || (err == nil && existing == nil) {
 		notFound(c, "Not found")
 		return
 	}
@@ -477,7 +512,11 @@ func UpdateExposedModelTestTime(c *gin.Context) {
 		})
 		return
 	}
-	m, err := db.UpdateExposedModelTestTime(c.Request.Context(), id, in.Protocol, in.Status)
+	m, err := db.UpdateExposedModelTestTime(c.Request.Context(), id, existing.TeamID, in.Protocol, in.Status)
+	if errors.Is(err, db.ErrNotFound) {
+		notFound(c, "Not found")
+		return
+	}
 	if err != nil {
 		serverError(c, err)
 		return
@@ -575,7 +614,22 @@ func RefreshProviderQuota(c *gin.Context) {
 		return
 	}
 	fetcher.RefreshOne(c.Request.Context(), *p)
-	snap, _ := fetcher.Cached(*p)
+	// Refresh may have rotated the stored credentials. Verify that the
+	// snapshot still belongs to the current configuration.
+	p, err = db.GetProvider(c.Request.Context(), id)
+	if err != nil {
+		serverError(c, errors.New("read provider after refresh"))
+		return
+	}
+	if p == nil {
+		notFound(c, "provider not found")
+		return
+	}
+	snap, cached := fetcher.Cached(*p)
+	if !cached {
+		c.JSON(http.StatusConflict, gin.H{"success": false, "message": "产商配置已变更，请刷新后重试"})
+		return
+	}
 	if snap.LastError != "" {
 		c.JSON(http.StatusBadGateway, gin.H{
 			"success":  false,
@@ -598,8 +652,7 @@ func UpdateProviderOpenAIAdminKey(c *gin.Context) {
 			AdminAPIKey string `json:"admin_api_key"`
 		}
 		// Keep request parsing errors generic so a rejected credential is never echoed.
-		if err := c.ShouldBindJSON(&input); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "密钥格式无效"})
+		if !bindJSON(c, &input) {
 			return
 		}
 		key = strings.TrimSpace(input.AdminAPIKey)
@@ -763,10 +816,7 @@ func DeleteLogs(c *gin.Context) {
 // Sessions — 按 session_id（由配置请求头解析）对 api_logs 进行聚合
 // ---------------------------------------------------------------------------
 
-// ListSessions returns one row per distinct non-NULL session_id, ordered
-// by most recent activity. The handler enriches each row with the distinct
-// model list and status code distribution so the list query stays
-// simple at the SQL layer.
+// ListSessions returns visible session summaries ordered by most recent activity.
 func ListSessions(c *gin.Context) {
 	limit, _ := strconv.Atoi(c.DefaultQuery("limit", "20"))
 	offset, _ := strconv.Atoi(c.DefaultQuery("offset", "0"))
@@ -780,22 +830,11 @@ func ListSessions(c *gin.Context) {
 		return
 	}
 
-	for i := range sessions {
-		models, mErr := db.GetDistinctSessionModels(c.Request.Context(), sessions[i].SessionID, logScope(c))
-		if mErr == nil {
-			sessions[i].Models = models
-		}
-		statuses, sErr := db.GetSessionStatusSummary(c.Request.Context(), sessions[i].SessionID, logScope(c))
-		if sErr == nil {
-			sessions[i].StatusSummary = statuses
-		}
-		protos, pErr := db.GetSessionProtocolSummary(c.Request.Context(), sessions[i].SessionID, logScope(c))
-		if pErr == nil {
-			sessions[i].ProtocolSummary = protos
-		}
+	total, err := db.GetSessionCount(c.Request.Context(), q, logScope(c))
+	if err != nil {
+		serverError(c, err)
+		return
 	}
-
-	total, _ := db.GetSessionCount(c.Request.Context(), q, logScope(c))
 	c.JSON(http.StatusOK, gin.H{"success": true, "data": sessions, "total": total})
 }
 
@@ -822,24 +861,16 @@ func GetSession(c *gin.Context) {
 		return
 	}
 
-	models, _ := db.GetDistinctSessionModels(c.Request.Context(), sessionID, logScope(c))
-	meta.Models = models
-	statuses, _ := db.GetSessionStatusSummary(c.Request.Context(), sessionID, logScope(c))
-	meta.StatusSummary = statuses
-	protos, _ := db.GetSessionProtocolSummary(c.Request.Context(), sessionID, logScope(c))
-	meta.ProtocolSummary = protos
-
 	logs, err := db.GetLogsBySession(c.Request.Context(), sessionID, limit, offset, logScope(c))
 	if err != nil {
 		serverError(c, err)
 		return
 	}
-	total, _ := db.GetLogCountBySession(c.Request.Context(), sessionID, logScope(c))
 
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"data":    logs,
-		"total":   total,
+		"total":   meta.RequestCount,
 		"meta":    meta,
 	})
 }
@@ -897,11 +928,19 @@ func TodayStats(c *gin.Context) {
 func DailyTokenStats(c *gin.Context) {
 	startDate := c.Query("start_date")
 	endDate := c.Query("end_date")
-	if startDate == "" {
-		startDate = time.Now().AddDate(0, 0, -6).Format("2006-01-02")
-	}
-	if endDate == "" {
-		endDate = time.Now().Format("2006-01-02")
+	if startDate == "" || endDate == "" {
+		zone, err := time.LoadLocation(config.Get().DBTimezone)
+		if err != nil {
+			serverError(c, err)
+			return
+		}
+		now := time.Now().In(zone)
+		if startDate == "" {
+			startDate = now.AddDate(0, 0, -6).Format(time.DateOnly)
+		}
+		if endDate == "" {
+			endDate = now.Format(time.DateOnly)
+		}
 	}
 
 	start, startErr := time.Parse(time.DateOnly, startDate)
@@ -1031,39 +1070,36 @@ func UpdateUserTeam(c *gin.Context) {
 	if c.IsAborted() {
 		return
 	}
-	userID, _ := strconv.Atoi(c.Param("user_id"))
-	currentRole := middleware.GetUserRole(c)
-	// 不能操作比自己权限高的用户
-	if currentRole != 1 {
-		target, err := db.GetUserByID(c.Request.Context(), userID)
-		if err != nil || target == nil {
-			c.JSON(http.StatusNotFound, gin.H{"success": false, "message": "用户不存在"})
-			return
-		}
-		if target.Role < currentRole {
-			c.JSON(http.StatusForbidden, gin.H{"success": false, "message": "不能越级操作"})
-			return
-		}
+	userID, err := parseIntParam(c, "user_id")
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "无效的用户 ID"})
+		return
 	}
+	// A missing field cannot silently unassign a user. Only explicit null clears it.
 	var in struct {
-		TeamID *int `json:"team_id"`
+		TeamID json.RawMessage `json:"team_id"`
 	}
 	if !bindJSON(c, &in) {
 		return
 	}
-	// role=2（管理员）只能将用户分配到自己所在的团队
-	if currentRole == 2 {
-		adminTeamID := middleware.GetTeamID(c)
-		if adminTeamID == nil {
-			c.JSON(http.StatusForbidden, gin.H{"success": false, "message": "你尚未被分配到任何团队"})
-			return
-		}
-		if in.TeamID != nil && *in.TeamID != *adminTeamID {
-			c.JSON(http.StatusForbidden, gin.H{"success": false, "message": "只能将用户分配到自己所在的团队"})
+	var teamID *int
+	if json.Unmarshal(in.TeamID, &teamID) != nil || (teamID != nil && *teamID <= 0) {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "team_id 必须是正整数或 null"})
+		return
+	}
+	if middleware.GetUserRole(c) == 2 {
+		own := middleware.GetTeamID(c)
+		if own == nil || (teamID != nil && *teamID != *own) {
+			forbidden(c, "只能管理本团队的普通用户")
 			return
 		}
 	}
-	if err := db.UpdateUserTeam(c.Request.Context(), userID, in.TeamID); err != nil {
+	err = db.AssignUserTeam(c.Request.Context(), c.GetInt(middleware.CtxUserID), userID, teamID)
+	if errors.Is(err, db.ErrNotFound) {
+		forbidden(c, "用户不存在或无权管理该用户")
+		return
+	}
+	if err != nil {
 		serverError(c, err)
 		return
 	}
@@ -1129,13 +1165,16 @@ func serverError(c *gin.Context, err error) {
 	slog.Error("handler error", "err", err, "path", c.Request.URL.Path)
 	c.JSON(http.StatusInternalServerError, gin.H{
 		"success": false,
-		"message": "internal error: " + err.Error(),
+		"message": "internal server error",
 	})
 }
 
 func bindJSON(c *gin.Context, dst any) bool {
-	body, err := io.ReadAll(c.Request.Body)
-	if err != nil || len(body) == 0 {
+	body, ok := readBody(c, "", maxRequestBytes)
+	if !ok {
+		return false
+	}
+	if len(body) == 0 {
 		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "Request body must be JSON"})
 		return false
 	}

@@ -31,7 +31,7 @@ type Snapshot struct {
 	LastError     string                 `json:"last_error,omitempty"`
 	FetchedAt     time.Time              `json:"fetched_at"`
 
-	openAIKeyDigest [sha256.Size]byte
+	configDigest [sha256.Size]byte
 }
 
 type OpenAIBillingSnapshot struct {

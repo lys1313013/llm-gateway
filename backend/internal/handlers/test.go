@@ -2,17 +2,12 @@ package handlers
 
 import (
 	"encoding/json"
-	"fmt"
-	"io"
 	"math"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
 
-	"github.com/lys1313013/llm-gateway/backend/internal/db"
 	"github.com/lys1313013/llm-gateway/backend/internal/middleware"
-	"github.com/lys1313013/llm-gateway/backend/internal/models"
-	"github.com/lys1313013/llm-gateway/backend/internal/proxy"
 )
 
 // testRouteTeamID permits an explicit cross-team target only for root. Team
@@ -45,192 +40,40 @@ func testRouteTeamID(c *gin.Context, data map[string]any) (int, bool) {
 	return teamID, true
 }
 
-func authorizeTestModel(c *gin.Context, data map[string]any, protocol string) (int, bool) {
-	model, _ := data["model"].(string)
-	if model == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"type": "invalid_request_error", "message": "model is required"}})
-		return 0, false
-	}
-	teamID, ok := testRouteTeamID(c, data)
+func TestChat(c *gin.Context)     { testRequest(c, "openai") }
+func TestMessages(c *gin.Context) { testRequest(c, "anthropic") }
+
+func testRequest(c *gin.Context, protocol string) {
+	body, ok := readBody(c, protocol, maxRequestBytes)
 	if !ok {
-		return 0, false
-	}
-	if middleware.GetUserRole(c) == 3 && !requireModelAccess(c, model, protocol) {
-		return 0, false
-	}
-	return teamID, true
-}
-
-// TestChat is the authorized OpenAI test endpoint (/api/test/chat).
-// Authentication is JWT (the RequireAuth middleware already ran); we don't
-// need an API key.
-func TestChat(c *gin.Context) {
-	body, err := io.ReadAll(c.Request.Body)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{
-			"message": "Request body must be JSON", "type": "invalid_request_error",
-		}})
 		return
 	}
-	var data map[string]any
-	if err := json.Unmarshal(body, &data); err != nil || data == nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{
-			"message": "Request body must be JSON", "type": "invalid_request_error",
-		}})
+	// Strip management metadata without rounding numeric arguments in the payload.
+	var fields map[string]json.RawMessage
+	var model string
+	if json.Unmarshal(body, &fields) != nil || json.Unmarshal(fields["model"], &model) != nil || model == "" {
+		proxyError(c, protocol, http.StatusBadRequest, "invalid_request_error", "A JSON object with a model is required")
 		return
 	}
-	teamID, allowed := authorizeTestModel(c, data, "openai")
-	if !allowed {
+	var stream bool
+	if raw, present := fields["stream"]; present && json.Unmarshal(raw, &stream) != nil {
+		proxyError(c, protocol, http.StatusBadRequest, "invalid_request_error", "Invalid stream flag")
 		return
 	}
-	// team_id is gateway management metadata, not an upstream API parameter.
-	delete(data, "team_id")
-	body, _ = json.Marshal(data)
-	model, _ := data["model"].(string)
-	routes, err := db.GetActiveRoutes(c.Request.Context(), teamID)
-	if err != nil {
-		serverError(c, err)
-		return
-	}
-	var route *models.ModelRoute
-	for i := range routes {
-		r := &routes[i]
-		if r.OpenAIBaseURL == nil || *r.OpenAIBaseURL == "" {
-			continue
+	selector := map[string]any{}
+	if raw, present := fields["team_id"]; present {
+		var team any
+		if json.Unmarshal(raw, &team) != nil {
+			proxyError(c, protocol, http.StatusBadRequest, "invalid_request_error", "Invalid team_id")
+			return
 		}
-		if ok := matchModel(r.ModelPattern, model); ok {
-			route = r
-			break
-		}
+		selector["team_id"] = team
+		delete(fields, "team_id")
+		body, _ = json.Marshal(fields)
 	}
-	if route == nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": gin.H{
-			"message": fmt.Sprintf("No route matched for model '%s'", model),
-			"type":    "invalid_request_error",
-		}})
+	team, ok := testRouteTeamID(c, selector)
+	if !ok || (middleware.GetUserRole(c) == 3 && !requireModelAccess(c, model, protocol)) {
 		return
 	}
-	target := buildOpenAITargetURL(route.OpenAIBaseURL)
-	cfg := models.ProxyConfig{
-		TargetURL:    target,
-		APIKey:       strDeref(route.APIKey),
-		Timeout:      route.Timeout,
-		LogRequests:  route.LogRequests,
-		LogResponses: route.LogResponses,
-		Model:        strDeref(route.TargetModel, model),
-		Protocol:     "openai",
-		ProviderID:   route.ProviderID,
-		ProviderName: strDeref(route.ProviderName),
-		UserID:       c.GetInt(middleware.CtxUserID),
-	}
-
-	status, headers, bodyRC, isStream, err := proxy.HandleOpenAI(c.Request.Context(), body, cfg)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{
-			"message": err.Error(), "type": "internal_server_error",
-		}})
-		return
-	}
-	if isStream {
-		writeStream(c, status, headers, bodyRC)
-		return
-	}
-	if bodyRC == nil {
-		c.JSON(status, gin.H{"error": gin.H{
-			"message": "upstream error", "type": "api_error",
-		}})
-		return
-	}
-	defer bodyRC.Close()
-	respBody, _ := io.ReadAll(bodyRC)
-	c.Data(status, "application/json", respBody)
-}
-
-// TestMessages is the authorized Anthropic test endpoint (/api/test/messages).
-func TestMessages(c *gin.Context) {
-	body, err := io.ReadAll(c.Request.Body)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"type":  "error",
-			"error": gin.H{"type": "invalid_request_error", "message": "Request body must be JSON"},
-		})
-		return
-	}
-	var data map[string]any
-	if err := json.Unmarshal(body, &data); err != nil || data == nil {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"type":  "error",
-			"error": gin.H{"type": "invalid_request_error", "message": "Request body must be JSON"},
-		})
-		return
-	}
-	teamID, allowed := authorizeTestModel(c, data, "anthropic")
-	if !allowed {
-		return
-	}
-	// team_id is gateway management metadata, not an upstream API parameter.
-	delete(data, "team_id")
-	body, _ = json.Marshal(data)
-	model, _ := data["model"].(string)
-	routes, err := db.GetActiveRoutes(c.Request.Context(), teamID)
-	if err != nil {
-		serverError(c, err)
-		return
-	}
-	var route *models.ModelRoute
-	for i := range routes {
-		r := &routes[i]
-		if r.AnthropicBaseURL == nil || *r.AnthropicBaseURL == "" {
-			continue
-		}
-		if ok := matchModel(r.ModelPattern, model); ok {
-			route = r
-			break
-		}
-	}
-	if route == nil {
-		c.JSON(http.StatusNotFound, gin.H{
-			"type":  "error",
-			"error": gin.H{"type": "not_found_error", "message": fmt.Sprintf("No route matched for model '%s'", model)},
-		})
-		return
-	}
-	base := strDeref(route.AnthropicBaseURL)
-	target := base + "/v1/messages"
-	cfg := models.ProxyConfig{
-		TargetURL:        target,
-		APIKey:           strDeref(route.APIKey),
-		Timeout:          route.Timeout,
-		LogRequests:      route.LogRequests,
-		LogResponses:     route.LogResponses,
-		Model:            strDeref(route.TargetModel, model),
-		Protocol:         "anthropic",
-		AnthropicVersion: "2023-06-01",
-		ProviderID:       route.ProviderID,
-		ProviderName:     strDeref(route.ProviderName),
-		UserID:           c.GetInt(middleware.CtxUserID),
-	}
-
-	status, headers, bodyRC, isStream, err := proxy.HandleAnthropic(c.Request.Context(), body, cfg)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{
-			"type":  "error",
-			"error": gin.H{"type": "internal_server_error", "message": err.Error()},
-		})
-		return
-	}
-	if isStream {
-		writeStream(c, status, headers, bodyRC)
-		return
-	}
-	if bodyRC == nil {
-		c.JSON(status, gin.H{
-			"type":  "error",
-			"error": gin.H{"type": "api_error", "message": "upstream error"},
-		})
-		return
-	}
-	defer bodyRC.Close()
-	respBody, _ := io.ReadAll(bodyRC)
-	c.Data(status, "application/json", respBody)
+	forwardRequest(c, body, model, protocol, team, stream, true)
 }

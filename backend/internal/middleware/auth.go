@@ -120,7 +120,7 @@ func applyAPIKey(c *gin.Context) {
 		return
 	}
 	hash := auth.HashAPIKey(apiKey)
-	rec, err := db.GetAPIKeyByHash(c.Request.Context(), hash)
+	rec, err := db.AuthenticateAPIKey(c.Request.Context(), hash)
 	if err != nil {
 		slog.Error("api key lookup", "err", err)
 		abort(c, http.StatusInternalServerError, gin.H{
@@ -137,7 +137,7 @@ func applyAPIKey(c *gin.Context) {
 		})
 		return
 	}
-	if !rec.IsActive {
+	if !rec.KeyActive {
 		abort(c, http.StatusForbidden, gin.H{
 			"error": gin.H{
 				"message": "未授权：API Key 已被禁用",
@@ -147,9 +147,7 @@ func applyAPIKey(c *gin.Context) {
 		return
 	}
 
-	// Look up the user to check if the user is active
-	user, err := db.GetUserByID(c.Request.Context(), rec.UserID)
-	if err != nil || user == nil || !user.IsActive {
+	if !rec.UserActive || rec.Role < 1 || rec.Role > 3 {
 		abort(c, http.StatusForbidden, gin.H{
 			"error": gin.H{
 				"message": "未授权：用户已被禁用",
@@ -159,14 +157,11 @@ func applyAPIKey(c *gin.Context) {
 		return
 	}
 
-	// Fire-and-forget update of last_used_at
-	go func(id int) { _ = db.UpdateAPIKeyLastUsed(c.Copy().Request.Context(), id) }(rec.ID)
-
 	c.Set(CtxAPIKeyID, rec.ID)
 	c.Set(CtxUserID, rec.UserID)
-	c.Set(CtxUsername, user.Username)
-	c.Set(CtxUserRole, user.Role)
-	c.Set(CtxTeamID, user.TeamID)
+	c.Set(CtxUsername, rec.Username)
+	c.Set(CtxUserRole, rec.Role)
+	c.Set(CtxTeamID, rec.TeamID)
 	c.Next()
 }
 

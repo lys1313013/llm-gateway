@@ -43,6 +43,22 @@ var migrations = []migration{
 		{sql: `SET LOCAL lock_timeout = '5s'`},
 		{sql: `ALTER TABLE api_logs ADD COLUMN api_key_id INTEGER`},
 	}},
+	{version: 5, name: "route_defaults_and_hash_only_api_keys", stmts: []statement{
+		{sql: `SET LOCAL lock_timeout = '5s'`},
+		// Preserve the column for older readers. Authentication uses key_hash.
+		{sql: `UPDATE api_keys SET key_value = NULL WHERE key_value IS NOT NULL`, warn: "已清除历史 API Key 明文"},
+		// A NULL is_active did not participate in routing. Keep it disabled.
+		{sql: `UPDATE model_route SET
+			timeout = COALESCE(timeout, -1), priority = COALESCE(priority, 0),
+			log_requests = COALESCE(log_requests, TRUE), log_responses = COALESCE(log_responses, TRUE),
+			is_active = COALESCE(is_active, FALSE)
+			WHERE timeout IS NULL OR priority IS NULL OR log_requests IS NULL
+			   OR log_responses IS NULL OR is_active IS NULL`, warn: "已补齐路由配置空值"},
+		{sql: `ALTER TABLE model_route
+			ALTER COLUMN timeout SET NOT NULL, ALTER COLUMN priority SET NOT NULL,
+			ALTER COLUMN log_requests SET NOT NULL, ALTER COLUMN log_responses SET NOT NULL,
+			ALTER COLUMN is_active SET NOT NULL`},
+	}},
 }
 
 // baselineStmts 是 version 1 的全部语句，顺序是硬约束，不得重排：

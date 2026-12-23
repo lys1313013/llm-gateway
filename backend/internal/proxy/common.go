@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // timeoutFromConfig converts the user-facing timeout config (seconds; -1 =
@@ -19,17 +20,17 @@ func timeoutFromConfig(seconds int) time.Duration {
 	return time.Duration(seconds) * time.Second
 }
 
-// streamingTransport disables connection reuse for long-lived streams
-// (mostly a no-op — http.Client handles this fine), but we use it as a
-// place to plug in tracing / metrics later.
+// Reuse upstream connections across requests and avoid compressed SSE payloads.
 var streamingTransport = &http.Transport{
-	DisableCompression: true,
-	MaxIdleConns:       100,
-	IdleConnTimeout:    90 * time.Second,
+	DisableCompression:  true,
+	MaxIdleConns:        100,
+	MaxIdleConnsPerHost: 20,
+	TLSHandshakeTimeout: 10 * time.Second,
+	IdleConnTimeout:     90 * time.Second,
 }
 
-func strPtr(s string) *string    { return &s }
-func intPtr(i int) *int          { return &i }
+func strPtr(s string) *string { return &s }
+func intPtr(i int) *int       { return &i }
 
 // intPtrOrNil returns nil for zero values so the DB stores NULL rather than 0.
 func intPtrOrNil(i int) *int {
@@ -54,8 +55,7 @@ const lastMessagePreviewLen = 100
 
 // extractLastMessagePreview pulls a short text preview from the last
 // conversational message in an LLM request body. Returns nil when no text
-// can be extracted (non-JSON body, no messages array, last message has no
-// textual content). The result is capped at lastMessagePreviewLen runes.
+// can be extracted. The result is capped at lastMessagePreviewLen runes.
 //
 // Supports the shapes used across OpenAI, Anthropic and Responses APIs:
 //   - messages[] with string or content-block array content
@@ -70,21 +70,30 @@ func extractLastMessagePreview(requestData []byte) *string {
 		return nil
 	}
 
-	// Candidates: "messages" (chat completions, anthropic) or "input" (responses)
-	var lastMsg any
+	return lastMessagePreview(body)
+}
+
+func lastMessagePreview(body object) *string {
 	if msgs, ok := body["messages"].([]any); ok && len(msgs) > 0 {
-		lastMsg = msgs[len(msgs)-1]
-	} else if inputs, ok := body["input"].([]any); ok && len(inputs) > 0 {
-		lastMsg = inputs[len(inputs)-1]
-	} else if s, ok := body["input"].(string); ok && s != "" {
+		return strPtrOrNil(truncateRunes(extractTextFromMessage(msgs[len(msgs)-1]), lastMessagePreviewLen))
+	}
+	if s, ok := body["input"].(string); ok {
 		return strPtrOrNil(truncateRunes(s, lastMessagePreviewLen))
 	}
-	if lastMsg == nil {
-		return nil
-	}
 
-	text := extractTextFromMessage(lastMsg)
-	return strPtrOrNil(truncateRunes(text, lastMessagePreviewLen))
+	// Responses tool rounds often end with several calls, results or reasoning
+	// items. Only conversational messages can supply the preview.
+	inputs, _ := body["input"].([]any)
+	for i := len(inputs) - 1; i >= 0; i-- {
+		msg, _ := inputs[i].(map[string]any)
+		if msg["role"] != "user" && msg["role"] != "assistant" {
+			continue
+		}
+		if text := truncateRunes(extractTextFromMessage(msg), lastMessagePreviewLen); text != "" {
+			return &text
+		}
+	}
+	return nil
 }
 
 // extractTextFromMessage pulls the first textual representation out of a
@@ -128,13 +137,25 @@ func extractTextFromMessage(msg any) string {
 // string is longer it is trimmed and "…" is appended, so callers always
 // get an indication that truncation happened.
 func truncateRunes(s string, maxRunes int) string {
-	s = strings.TrimSpace(s)
-	// Collapse runs of whitespace into single spaces so a JSON-formatted
-	// multi-line message reads cleanly in the DB preview column.
-	s = strings.Join(strings.Fields(s), " ")
-	runes := []rune(s)
-	if len(runes) <= maxRunes {
-		return s
+	if maxRunes <= 0 {
+		return ""
 	}
-	return string(runes[:maxRunes-1]) + "…"
+	// Stop as soon as the preview fills, even for a multi-megabyte prompt.
+	runes := make([]rune, 0, maxRunes+1)
+	space := false
+	for _, r := range s {
+		if unicode.IsSpace(r) {
+			space = len(runes) > 0
+			continue
+		}
+		if space {
+			runes = append(runes, ' ')
+			space = false
+		}
+		runes = append(runes, r)
+		if len(runes) > maxRunes {
+			return string(runes[:maxRunes-1]) + "…"
+		}
+	}
+	return string(runes)
 }

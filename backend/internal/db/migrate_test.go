@@ -2,9 +2,11 @@ package db
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -485,5 +487,113 @@ func TestLogTimeIndexUpgradeFromV1(t *testing.T) {
 	}
 	if err := VerifySchema(ctx); err != nil {
 		t.Fatalf("schema check after upgrade: %v", err)
+	}
+}
+
+func TestMigrateV5RouteDefaultsAndKeyRedaction(t *testing.T) {
+	setupScratch(t)
+	ctx := context.Background()
+	func() {
+		all := migrations
+		migrations = all[:4]
+		defer func() { migrations = all }()
+		if err := Migrate(ctx, MigrateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}()
+	if _, err := Pool.Exec(ctx, `
+		INSERT INTO team(name) VALUES ('test');
+		INSERT INTO users(username,password_hash) VALUES ('test','dummy');
+		INSERT INTO api_keys(user_id,key_hash,key_prefix,key_value)
+			SELECT id,'kept-hash','kept-prefix','legacy-value' FROM users;
+		INSERT INTO model_route(model_pattern,route_type,team_id,timeout,priority,log_requests,log_responses,is_active)
+			SELECT 'legacy','openai',id,NULL,NULL,NULL,NULL,NULL FROM team;
+		INSERT INTO model_route(model_pattern,route_type,team_id,timeout,priority,log_requests,log_responses,is_active)
+			SELECT 'active','openai',id,17,9,FALSE,FALSE,TRUE FROM team`); err != nil {
+		t.Fatal(err)
+	}
+	if err := Migrate(ctx, MigrateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	var redacted bool
+	if err := Pool.QueryRow(ctx, `SELECT key_value IS NULL AND key_hash='kept-hash' AND key_prefix='kept-prefix' FROM api_keys`).Scan(&redacted); err != nil || !redacted {
+		t.Fatalf("key redaction failed: %v", err)
+	}
+	var nullable int
+	if err := Pool.QueryRow(ctx, `SELECT count(*) FROM information_schema.columns
+		WHERE table_name='model_route' AND column_name IN ('timeout','priority','log_requests','log_responses','is_active')
+		  AND is_nullable='YES'`).Scan(&nullable); err != nil || nullable != 0 {
+		t.Fatalf("nullable route fields: %d, err=%v", nullable, err)
+	}
+	routes, err := GetAllRoutes(ctx)
+	if err != nil || len(routes) != 2 {
+		t.Fatalf("read migrated routes: %v", err)
+	}
+	active, legacy := routes[0], routes[1]
+	if legacy.IsActive || legacy.Timeout != -1 || legacy.Priority != 0 || !legacy.LogRequests || !legacy.LogResponses {
+		t.Fatalf("legacy defaults changed: %+v", legacy)
+	}
+	if !active.IsActive || active.Timeout != 17 || active.Priority != 9 || active.LogRequests || active.LogResponses {
+		t.Fatalf("existing settings changed: %+v", active)
+	}
+}
+
+func TestRouteUpdateJSON(t *testing.T) {
+	model := "new-model"
+	for _, tc := range []struct {
+		body string
+		want *string
+	}{
+		{`{"timeout":null,"priority":null}`, nil},
+		{`{"target_model":null}`, new(string)},
+		{`{"target_model":""}`, new(string)},
+		{`{"target_model":"new-model"}`, &model},
+	} {
+		var in UpdateRouteInput
+		if err := json.Unmarshal([]byte(tc.body), &in); err != nil || !reflect.DeepEqual(in.TargetModel, tc.want) {
+			t.Fatalf("body %s target=%v err=%v", tc.body, in.TargetModel, err)
+		}
+	}
+}
+
+func TestRoutePartialUpdateAndReadRollback(t *testing.T) {
+	setupScratch(t)
+	ctx := context.Background()
+	if err := Migrate(ctx, MigrateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	team, err := CreateTeam(ctx, CreateTeamInput{Name: "route-test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	timeout, priority, logRequests, target := 17, 4, false, "upstream"
+	route, err := CreateRoute(ctx, CreateRouteInput{ModelPattern: "*", RouteType: "openai", TeamID: team.ID,
+		Timeout: &timeout, Priority: &priority, LogRequests: &logRequests, TargetModel: &target})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var patch UpdateRouteInput
+	if err := json.Unmarshal([]byte(`{"priority":null,"timeout":null,"log_responses":false}`), &patch); err != nil {
+		t.Fatal(err)
+	}
+	updated, err := UpdateRoute(ctx, route.ID, patch)
+	if err != nil || updated.Timeout != timeout || updated.Priority != priority || updated.LogRequests || updated.LogResponses ||
+		!updated.IsActive || updated.ModelPattern != "*" || updated.RouteType != "openai" || updated.TargetModel == nil || *updated.TargetModel != target {
+		t.Fatalf("partial update: %+v err=%v", updated, err)
+	}
+	other := team.ID + 1
+	if _, err := UpdateRoute(ctx, route.ID, UpdateRouteInput{ExpectedTeamID: &other}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("stale team: %v", err)
+	}
+	// Simulate a legacy row that cannot be scanned into a non-null time.Time.
+	if _, err := Pool.Exec(ctx, `UPDATE model_route SET create_time=NULL WHERE id=$1`, route.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := UpdateRoute(ctx, route.ID, UpdateRouteInput{Priority: new(int)}); err == nil {
+		t.Fatal("expected read to fail")
+	}
+	var current int
+	if err := Pool.QueryRow(ctx, `SELECT priority FROM model_route WHERE id=$1`, route.ID).Scan(&current); err != nil || current != priority {
+		t.Fatalf("partial write survived read failure: priority=%d err=%v", current, err)
 	}
 }
