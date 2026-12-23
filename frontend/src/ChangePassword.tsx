@@ -5,6 +5,7 @@ import { apiFetch } from './api'
 interface ChangePasswordProps {
   open: boolean
   onClose: () => void
+  onChanged: () => void
 }
 
 interface ChangePasswordForm {
@@ -13,7 +14,7 @@ interface ChangePasswordForm {
   confirm_password: string
 }
 
-const ChangePassword = ({ open, onClose }: ChangePasswordProps) => {
+const ChangePassword = ({ open, onClose, onChanged }: ChangePasswordProps) => {
   const [form] = Form.useForm<ChangePasswordForm>()
 
   useEffect(() => {
@@ -33,13 +34,14 @@ const ChangePassword = ({ open, onClose }: ChangePasswordProps) => {
       })
       const json = await res.json()
       if (json.success) {
-        message.success('密码修改成功')
+        message.success('密码修改成功，请使用新密码重新登录')
         onClose()
+        onChanged()
       } else {
         message.error(json.message || '密码修改失败')
       }
-    } catch {
-      // validation error or network error; antd already shows field errors
+    } catch (error) {
+      if (error instanceof Error) message.error('密码修改请求失败，请重试')
     }
   }
 
@@ -51,7 +53,7 @@ const ChangePassword = ({ open, onClose }: ChangePasswordProps) => {
       onCancel={onClose}
       okText="确认"
       cancelText="取消"
-      destroyOnClose
+      destroyOnHidden
     >
       <Form form={form} layout="vertical" preserve={false}>
         <Form.Item

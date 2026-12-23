@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { Table, Tag, Button, Popconfirm, Select, Space, message } from 'antd'
-import { apiFetch, getCurrentUser } from './api'
+import { apiFetch, canRemoveTeamMember, getCurrentUser } from './api'
 
 interface User {
   id: number
@@ -23,11 +23,8 @@ const UserManagement = () => {
   const [teams, setTeams] = useState<{ id: number; name: string }[]>([])
   const [loading, setLoading] = useState(false)
   const currentUser = getCurrentUser()
-  // role=2（管理员）只能分配到自己的团队
-  const assignableTeams =
-    currentUser?.role === 2 && currentUser.team_id
-      ? teams.filter((t) => t.id === currentUser.team_id)
-      : teams
+  const isRoot = currentUser?.role === 1
+  const singleTeam = teams.length === 1 ? teams[0] : undefined
 
   const fetchTeams = async () => {
     try {
@@ -56,9 +53,26 @@ const UserManagement = () => {
     // queueMicrotask 延迟到 effect 同步阶段之后执行，避免在 effect 体内同步 setState
     queueMicrotask(() => {
       fetchUsers()
-      fetchTeams()
+      if (isRoot) void fetchTeams()
     })
-  }, [])
+  }, [isRoot])
+
+  const updateUser = async (user: User, change: { team_id: number | null } | { role: number }) => {
+    if (!isRoot && (!('team_id' in change) || change.team_id !== null || !canRemoveTeamMember(currentUser, user))) return
+    const field = 'team_id' in change ? 'team' : 'role'
+    try {
+      const res = await apiFetch(`/api/auth/users/${user.id}/${field}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(change),
+      })
+      const result = await res.json()
+      if (!res.ok || !result.success) throw new Error(result.message || '更新用户失败')
+      await fetchUsers()
+    } catch (e) {
+      message.error(e instanceof Error ? e.message : '更新用户失败')
+    }
+  }
 
   const handleDelete = async (user: User) => {
     try {
@@ -78,9 +92,7 @@ const UserManagement = () => {
   const canDelete = (target: User) => {
     if (!currentUser) return false
     if (target.id === currentUser.id) return false
-    if (target.role <= 1) return false // can't delete root
-    if (currentUser.role >= target.role) return false // can't delete same/higher (lower=more power)
-    return true
+    return (isRoot && [2, 3].includes(target.role)) || canRemoveTeamMember(currentUser, target)
   }
 
   const columns = [
@@ -91,21 +103,13 @@ const UserManagement = () => {
       dataIndex: 'role',
       key: 'role',
       render: (role: number, record: User) => {
-        const isRoot = currentUser?.role === 1
         if (isRoot && role > 1) {
           return (
             <Select
               size="small"
               style={{ width: 120 }}
               value={role}
-              onChange={async (newRole) => {
-                await apiFetch(`/api/auth/users/${record.id}/role`, {
-                  method: 'PUT',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ role: newRole }),
-                })
-                fetchUsers()
-              }}
+              onChange={newRole => void updateUser(record, { role: newRole })}
               options={[
                 { value: 2, label: '管理员' },
                 { value: 3, label: '普通用户' },
@@ -144,33 +148,47 @@ const UserManagement = () => {
       width: 240,
       render: (_: unknown, record: User) => (
         <Space>
-          <Select
-            allowClear
-            size="small"
-            placeholder="分配团队"
-            style={{ width: 130 }}
-            value={record.team_id}
-            onChange={async (teamId) => {
-              await apiFetch(`/api/auth/users/${record.id}/team`, {
-                method: 'PUT',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ team_id: teamId || null }),
-              })
-              fetchUsers()
-            }}
-            options={assignableTeams.map((t) => ({ value: t.id, label: t.name }))}
-          />
-          <Popconfirm
+          {isRoot && (singleTeam && record.team_id == null ? (
+            <Button
+              size="small"
+              title={`分配至 ${singleTeam.name}`}
+              onClick={() => void updateUser(record, { team_id: singleTeam.id })}
+            >
+              <span style={{ maxWidth: 112, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                分配至 {singleTeam.name}
+              </span>
+            </Button>
+          ) : (
+            <Select
+              allowClear
+              size="small"
+              placeholder="分配团队"
+              style={{ width: 130 }}
+              value={record.team_id}
+              onChange={teamId => void updateUser(record, { team_id: teamId ?? null })}
+              options={teams.map((t) => ({ value: t.id, label: t.name }))}
+            />
+          ))}
+          {canRemoveTeamMember(currentUser, record) && (
+            <Popconfirm
+              title={`确定将 ${record.username} 移出本团队？`}
+              onConfirm={() => updateUser(record, { team_id: null })}
+              okText="移出"
+              cancelText="取消"
+            >
+              <Button size="small">移出团队</Button>
+            </Popconfirm>
+          )}
+          {canDelete(record) && <Popconfirm
             title="确定删除此用户？"
             onConfirm={() => handleDelete(record)}
             okText="删除"
             cancelText="取消"
-            disabled={!canDelete(record)}
           >
-            <Button danger size="small" disabled={!canDelete(record)}>
+            <Button danger size="small">
               删除
             </Button>
-          </Popconfirm>
+          </Popconfirm>}
         </Space>
       ),
     },

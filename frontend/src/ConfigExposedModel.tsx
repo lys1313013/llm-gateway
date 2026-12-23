@@ -5,6 +5,7 @@ import type { TableColumnsType } from 'antd'
 import dayjs from 'dayjs'
 import { apiFetch, getCurrentUser } from './api'
 import { useTheme } from './theme/ThemeContext'
+import { useSingleOptionDefault } from './useSingleOptionDefault'
 
 export type ExposedModelRecord = {
   id: number
@@ -214,6 +215,8 @@ const ConfigExposedModel = () => {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
+
+  useSingleOptionDefault(form, 'team_id', teams, modalVisible && !editingRecord)
 
   const handleAdd = () => {
     setEditingRecord(null)

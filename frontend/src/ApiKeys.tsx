@@ -13,7 +13,6 @@ interface ApiKeyRecord {
   id: number
   user_id: number
   key_prefix: string
-  key_value: string | null
   name: string
   is_active: boolean
   created_at: string
@@ -24,7 +23,7 @@ const ApiKeys = () => {
   const [data, setData] = useState<ApiKeyRecord[]>([])
   const [loading, setLoading] = useState(false)
   const [createModalVisible, setCreateModalVisible] = useState(false)
-  const [showKeyModal, setShowKeyModal] = useState(false)
+  const [creating, setCreating] = useState(false)
   const [newKeyValue, setNewKeyValue] = useState('')
   const [editModalVisible, setEditModalVisible] = useState(false)
   const [editingRecord, setEditingRecord] = useState<ApiKeyRecord | null>(null)
@@ -36,7 +35,11 @@ const ApiKeys = () => {
     try {
       const res = await apiFetch('/api/auth/api_keys')
       const json = await res.json()
-      if (json.success) setData(json.data ?? [])
+      if (json.success) {
+        // Older servers may still include the full key. Keep only list metadata.
+        setData((json.data ?? []).map(({ id, user_id, key_prefix, name, is_active, created_at, last_used_at }: ApiKeyRecord) =>
+          ({ id, user_id, key_prefix, name, is_active, created_at, last_used_at })))
+      }
     } catch {
       message.error('获取 API Key 列表失败')
     } finally {
@@ -50,6 +53,8 @@ const ApiKeys = () => {
   }, [fetchData])
 
   const handleCreate = async () => {
+    if (creating) return
+    setCreating(true)
     try {
       const values = await form.validateFields()
       const res = await apiFetch('/api/auth/api_keys', {
@@ -62,13 +67,14 @@ const ApiKeys = () => {
         setCreateModalVisible(false)
         form.resetFields()
         setNewKeyValue(json.data.key)
-        setShowKeyModal(true)
         void fetchData()
       } else {
         message.error(json.message || '创建失败')
       }
-    } catch {
-      // validation error
+    } catch (e) {
+      if (e instanceof Error) message.error('创建 API Key 失败，请刷新列表确认')
+    } finally {
+      setCreating(false)
     }
   }
 
@@ -178,36 +184,11 @@ const ApiKeys = () => {
 
   const columns: TableColumnsType<ApiKeyRecord> = [
     { title: 'ID', dataIndex: 'id', width: 60 },
+    { title: '名称', dataIndex: 'name' },
     {
-      title: '名称',
-      dataIndex: 'name',
-      render: (name: string, record) => (
-        <span>
-          {name}
-          <Button
-            type="text"
-            size="small"
-            icon={<EditOutlined />}
-            onClick={() => openEditModal(record)}
-            style={{ marginLeft: 4 }}
-          />
-        </span>
-      ),
-    },
-    {
-      title: 'Key',
+      title: 'Key 前缀',
       dataIndex: 'key_prefix',
-      render: (_: string, record) => (
-        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-          <Text code>{record.key_prefix}</Text>
-          <Button
-            type="text"
-            size="small"
-            icon={<CopyOutlined />}
-            onClick={() => copyText(record.key_value || record.key_prefix)}
-          />
-        </span>
-      ),
+      render: (prefix: string) => <Text code>{prefix}</Text>,
     },
     {
       title: '状态',
@@ -271,6 +252,7 @@ const ApiKeys = () => {
       <Modal
         title="创建 API Key"
         open={createModalVisible}
+        confirmLoading={creating}
         onOk={handleCreate}
         onCancel={() => { setCreateModalVisible(false); form.resetFields() }}
       >
@@ -296,13 +278,14 @@ const ApiKeys = () => {
 
       <Modal
         title="API Key 已创建"
-        open={showKeyModal}
-        onOk={() => setShowKeyModal(false)}
-        onCancel={() => setShowKeyModal(false)}
+        open={!!newKeyValue}
+        destroyOnHidden
+        onOk={() => setNewKeyValue('')}
+        onCancel={() => setNewKeyValue('')}
         cancelButtonProps={{ style: { display: 'none' } }}
       >
         <Alert
-          message="请立即复制以下 API Key，关闭此窗口后将无法再次查看完整 Key！"
+          title="请立即复制以下 API Key，关闭此窗口后将无法再次查看完整 Key！"
           type="warning"
           showIcon
           style={{ marginBottom: 16 }}

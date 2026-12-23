@@ -4,6 +4,7 @@ import {
   Badge,
   Button,
   Card,
+  Checkbox,
   Col,
   Drawer,
   Empty,
@@ -40,12 +41,13 @@ export type ProviderRecord = {
   openai_base_url: string | null
   anthropic_base_url: string | null
   responses_base_url: string | null
-  api_key: string | null
+  has_api_key: boolean
+  has_openai_admin_api_key: boolean
   remark: string | null
   quota_url: string | null
   quota_format: string | null
-  quota_access_token: string | null
-  quota_refresh_token: string | null
+  has_quota_access_token: boolean
+  has_quota_refresh_token: boolean
   quota_account_id: string | null
   is_active: boolean
   create_time: string
@@ -728,9 +730,11 @@ const ConfigProvider = () => {
   const [form] = Form.useForm()
   // 驱动 chatgpt token 字段的条件渲染（quota_format 由预置写入隐藏字段）
   const quotaFormat = Form.useWatch('quota_format', form)
+  const clearAPIKey = Form.useWatch('clear_api_key', form)
+  const clearQuotaTokens = Form.useWatch('clear_quota_tokens', form)
+  const hasQuotaTokens = editingRecord?.has_quota_access_token && editingRecord.has_quota_refresh_token
 
   const [presets, setPresets] = useState<ProviderPreset[]>([])
-  const [selectedPresetId, setSelectedPresetId] = useState<string | undefined>(undefined)
 
   // Quota state — fully independent from the provider table state.
   const [quotaEntries, setQuotaEntries] = useState<ProviderQuotaEntry[]>([])
@@ -801,8 +805,9 @@ const ConfigProvider = () => {
     return () => { cancelled = true }
   }, [])
 
-  const applyPreset = (preset: ProviderPreset) => {
+  const applyPreset = useCallback((preset: ProviderPreset) => {
     form.setFieldsValue({
+      preset_id: preset.id,
       name: preset.name,
       openai_base_url: preset.openai_base_url || undefined,
       anthropic_base_url: preset.anthropic_base_url || undefined,
@@ -810,9 +815,21 @@ const ConfigProvider = () => {
       quota_url: preset.quota_url || undefined,
       quota_format: preset.quota_format || undefined,
       remark: preset.remark || undefined,
-      // api_key intentionally left untouched — always user-supplied.
+      // Credentials are bound to a destination. Changing the preset must
+      // never send an earlier entry to the new provider.
+      api_key: undefined,
+      quota_access_token: undefined,
+      quota_refresh_token: undefined,
+      quota_account_id: undefined,
     })
-  }
+  }, [form])
+
+  useEffect(() => {
+    // 预置可能晚于弹窗加载，避免覆盖用户已填写的地址或凭据。
+    if (modalVisible && !editingRecord && presets.length === 1 && !form.isFieldsTouched()) {
+      applyPreset(presets[0])
+    }
+  }, [modalVisible, editingRecord, presets, form, applyPreset])
 
   const handleRefreshOne = useCallback(async (providerId: number) => {
     try {
@@ -832,32 +849,17 @@ const ConfigProvider = () => {
 
   const handleAdd = () => {
     setEditingRecord(null)
-    setSelectedPresetId(undefined)
     form.resetFields()
-    form.setFieldsValue({ is_active: true })
     setModalVisible(true)
   }
 
-  // 表格里的启用开关：直接整表 PUT（后端全列覆盖，必须把现有值全部带上）
+  // 只更新开关，避免覆盖并发修改或已自动轮换的凭据。
   const handleToggleActive = async (record: ProviderRecord, checked: boolean) => {
     try {
       const res = await apiFetch(`/api/provider/${record.id}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          name: record.name,
-          openai_base_url: record.openai_base_url,
-          anthropic_base_url: record.anthropic_base_url,
-          responses_base_url: record.responses_base_url,
-          api_key: record.api_key,
-          remark: record.remark,
-          quota_url: record.quota_url,
-          quota_format: record.quota_format,
-          quota_access_token: record.quota_access_token,
-          quota_refresh_token: record.quota_refresh_token,
-          quota_account_id: record.quota_account_id,
-          is_active: checked,
-        }),
+        body: JSON.stringify({ is_active: checked }),
       })
       const json = await res.json()
       if (json.success) {
@@ -873,18 +875,15 @@ const ConfigProvider = () => {
 
   const handleEdit = (record: ProviderRecord) => {
     setEditingRecord(record)
-    setSelectedPresetId(undefined)
+    form.resetFields()
     form.setFieldsValue({
       name: record.name,
       openai_base_url: record.openai_base_url,
       anthropic_base_url: record.anthropic_base_url,
       responses_base_url: record.responses_base_url,
-      api_key: record.api_key,
       remark: record.remark,
       quota_url: record.quota_url,
       quota_format: record.quota_format,
-      quota_access_token: record.quota_access_token,
-      quota_refresh_token: record.quota_refresh_token,
       quota_account_id: record.quota_account_id,
       is_active: record.is_active,
     })
@@ -910,18 +909,24 @@ const ConfigProvider = () => {
   const handleSave = async () => {
     try {
       const values = await form.validateFields()
+      delete values.preset_id
       if (!values.openai_base_url && !values.anthropic_base_url && !values.responses_base_url) {
         message.error('请至少填写一个协议的 Base URL')
         return
       }
-      if (!values.api_key) {
+      values.api_key = values.clear_api_key ? undefined : values.api_key?.trim() || undefined
+      if (!editingRecord && !values.api_key) {
         message.error('请填写 API Key')
         return
       }
-      if (values.quota_format === QUOTA_FORMAT_CHATGPT &&
-          (!values.quota_access_token || !values.quota_refresh_token)) {
-        message.error('ChatGPT 订阅配额查询需要 access_token 和 refresh_token')
-        return
+      if (values.quota_format === QUOTA_FORMAT_CHATGPT) {
+        values.quota_access_token = values.clear_quota_tokens ? undefined : values.quota_access_token?.trim() || undefined
+        values.quota_refresh_token = values.clear_quota_tokens ? undefined : values.quota_refresh_token?.trim() || undefined
+        if (!!values.quota_access_token !== !!values.quota_refresh_token ||
+          (!editingRecord && !values.quota_access_token)) {
+          message.error('请同时填写 Access Token 和 Refresh Token')
+          return
+        }
       }
 
       const isEdit = !!editingRecord
@@ -942,8 +947,10 @@ const ConfigProvider = () => {
       } else {
         message.error('保存失败: ' + json.message)
       }
-    } catch (e) {
-      console.error(e)
+    } catch (error) {
+      // Ant Design validation errors include the entire form, including
+      // credentials. The fields already display the validation messages.
+      if (error instanceof Error) message.error('保存失败，请重试')
     }
   }
 
@@ -961,8 +968,10 @@ const ConfigProvider = () => {
       anthropic_base_url?: string
       responses_base_url?: string
       api_key?: string
+      clear_api_key?: boolean
     }
-    if (!v.api_key) {
+    const apiKey = v.api_key?.trim()
+    if (v.clear_api_key || (!apiKey && !editingRecord?.has_api_key)) {
       message.error('请先填写 API Key')
       return
     }
@@ -980,7 +989,8 @@ const ConfigProvider = () => {
           openai_base_url: v.openai_base_url || undefined,
           anthropic_base_url: v.anthropic_base_url || undefined,
           responses_base_url: v.responses_base_url || undefined,
-          api_key: v.api_key,
+          api_key: apiKey || undefined,
+          provider_id: apiKey ? undefined : editingRecord?.id,
         }),
       })
       const json = await res.json()
@@ -1100,19 +1110,18 @@ const ConfigProvider = () => {
           open={modalVisible}
           onOk={handleSave}
           onCancel={() => setModalVisible(false)}
+          afterClose={() => form.resetFields()}
           destroyOnHidden
           width={720}
         >
-          <Form form={form} layout="vertical">
+          <Form form={form} layout="vertical" initialValues={{ is_active: true }}>
             {!editingRecord && presets.length > 0 && (
-              <Form.Item label="选择预置产商" tooltip="选填；选择后会自动填入接口地址和配额查询，仍可手动修改">
+              <Form.Item name="preset_id" label="选择预置产商" tooltip="选填；选择后会自动填入接口地址和配额查询，仍可手动修改">
                 <Select
                   allowClear
                   showSearch
                   placeholder={presets.length === 0 ? '暂无预置' : '从预置列表中选择（可选）'}
-                  value={selectedPresetId}
                   onChange={(id: string | undefined) => {
-                    setSelectedPresetId(id)
                     if (!id) return
                     const p = presets.find((x) => x.id === id)
                     if (p) applyPreset(p)
@@ -1172,17 +1181,22 @@ const ConfigProvider = () => {
             <Form.Item
               name="api_key"
               label="API Key"
-              tooltip="同一厂商对两种协议共用一个 Key，配额查询也复用此 Key"
-              rules={[{ required: true }]}
+              tooltip="同一厂商的协议共用此 Key。修改接口地址时请重新填写或清除 Key。"
+              rules={[{ required: !editingRecord }]}
             >
-              <Input.Password placeholder="输入 API Key" />
+              <Input.Password
+                autoComplete="new-password"
+                disabled={clearAPIKey}
+                placeholder={editingRecord?.has_api_key ? '已配置，留空保留原值' : '输入 API Key'}
+              />
             </Form.Item>
+            {editingRecord?.has_api_key && (
+              <Form.Item name="clear_api_key" valuePropName="checked">
+                <Checkbox>保存时清除 API Key</Checkbox>
+              </Form.Item>
+            )}
 
-            {/*
-              配额查询的 URL/Format 不暴露给用户（由预置产商写入），但保留
-              在 form 实例里随提交体回传——后端 UpdateProvider 是全列覆盖，
-              缺字段会把已有值清掉。
-            */}
+            {/* 配额查询的 URL 和格式由预置产商提供。 */}
             <Form.Item name="quota_url" hidden>
               <Input />
             </Form.Item>
@@ -1199,18 +1213,25 @@ const ConfigProvider = () => {
                   name="quota_access_token"
                   label="Access Token"
                   tooltip="来自 ~/.codex/auth.json 的 tokens.access_token（先运行 codex login）"
-                  rules={[{ required: true, message: '请填写 access_token' }]}
+                  rules={[{ required: !editingRecord, message: '请填写 access_token' }]}
                 >
-                  <Input.Password placeholder="tokens.access_token" />
+                  <Input.Password autoComplete="new-password" disabled={clearQuotaTokens}
+                    placeholder={hasQuotaTokens ? '已配置，留空保留原值' : 'tokens.access_token'} />
                 </Form.Item>
                 <Form.Item
                   name="quota_refresh_token"
                   label="Refresh Token"
                   tooltip="来自 ~/.codex/auth.json 的 tokens.refresh_token，access_token 过期后自动用它换新"
-                  rules={[{ required: true, message: '请填写 refresh_token' }]}
+                  rules={[{ required: !editingRecord, message: '请填写 refresh_token' }]}
                 >
-                  <Input.Password placeholder="tokens.refresh_token" />
+                  <Input.Password autoComplete="new-password" disabled={clearQuotaTokens}
+                    placeholder={hasQuotaTokens ? '已配置，留空保留原值' : 'tokens.refresh_token'} />
                 </Form.Item>
+                {(editingRecord?.has_quota_access_token || editingRecord?.has_quota_refresh_token) && (
+                  <Form.Item name="clear_quota_tokens" valuePropName="checked">
+                    <Checkbox>保存时清除 Access Token 和 Refresh Token</Checkbox>
+                  </Form.Item>
+                )}
                 <Form.Item
                   name="quota_account_id"
                   label="Account ID（可选）"
@@ -1265,7 +1286,7 @@ const ConfigProvider = () => {
                       copyable
                       style={{ whiteSpace: 'pre-wrap', marginBottom: 0, marginTop: 4 }}
                     >
-                      {r.response || '（空响应）'}
+                      {r.response || '连接成功，已隐藏上游返回内容'}
                     </Typography.Paragraph>
                   ) : (
                     <Typography.Paragraph

@@ -1,9 +1,11 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { Button, Card, Col, Form, Input, InputNumber, Modal, Popconfirm, Row, Select, Space, Switch, Table, Tag, message } from 'antd'
 import type { TableColumnsType } from 'antd'
 import dayjs from 'dayjs'
 import type { ProviderRecord } from './ConfigProvider'
 import { apiFetch, getCurrentUser } from './api'
+import { isRoutePriority, isRouteTimeout, routeEditValues } from './routeForm'
+import { useSingleOptionDefault } from './useSingleOptionDefault'
 
 export type RouteRecord = {
   id: number
@@ -34,7 +36,7 @@ const ConfigRoute = () => {
   const [editingRecord, setEditingRecord] = useState<RouteRecord | null>(null)
   const [form] = Form.useForm()
 
-  const fetchData = async () => {
+  const fetchData = useCallback(async () => {
     setLoading(true)
     try {
       const [resRoutes, resProviders] = await Promise.all([
@@ -58,34 +60,23 @@ const ConfigRoute = () => {
     } finally {
       setLoading(false)
     }
-  }
+  }, [isRoot])
 
   useEffect(() => {
     // queueMicrotask 延迟到 effect 同步阶段之后执行，避免在 effect 体内同步 setState
     queueMicrotask(() => void fetchData())
-  }, [])
+  }, [fetchData])
+
+  useSingleOptionDefault(form, 'team_id', teams, modalVisible && !editingRecord)
+  useSingleOptionDefault(form, 'provider_id', providers, modalVisible)
 
   const handleAdd = () => {
     setEditingRecord(null)
     form.resetFields()
 
-    const lastProviderId = localStorage.getItem('last_selected_provider_id')
-    let defaultProviderId = undefined
-    if (lastProviderId && providers.some(p => p.id.toString() === lastProviderId)) {
-      defaultProviderId = Number(lastProviderId)
-    } else if (providers.length > 0) {
-      defaultProviderId = providers[0].id
-    }
-
-    // route_type 在弹窗里没有对应控件，但库里是 NOT NULL —— 不显式给个值，
-    // 新增会直接撞空值约束报 500。路由匹配实际看的是 provider 的 base_url，
-    // 这个字段目前不参与判定。
-    const defaultTeamId = teams.length > 0 ? teams[0].id : undefined
-
+    // 协议由产商的 base_url 判定，保留兼容字段 route_type。
     form.setFieldsValue({
-      provider_id: defaultProviderId,
       route_type: 'openai',
-      team_id: defaultTeamId,
       timeout: 600,
       log_requests: true,
       log_responses: true,
@@ -97,7 +88,8 @@ const ConfigRoute = () => {
 
   const handleEdit = (record: RouteRecord) => {
     setEditingRecord(record)
-    form.setFieldsValue(record)
+    form.resetFields()
+    form.setFieldsValue(routeEditValues(record))
     setModalVisible(true)
   }
 
@@ -120,10 +112,6 @@ const ConfigRoute = () => {
     try {
       const values = await form.validateFields()
 
-      if (values.provider_id) {
-        localStorage.setItem('last_selected_provider_id', values.provider_id.toString())
-      }
-
       const isEdit = !!editingRecord
       const url = isEdit ? `/api/route/${editingRecord.id}` : '/api/route'
       const method = isEdit ? 'PUT' : 'POST'
@@ -131,7 +119,7 @@ const ConfigRoute = () => {
       const res = await apiFetch(url, {
         method,
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(values),
+        body: JSON.stringify({ ...values, target_model: values.target_model?.trim() || null }),
       })
       const json = await res.json()
       if (json.success) {
@@ -231,6 +219,7 @@ const ConfigRoute = () => {
         width={600}
       >
         <Form form={form} layout="vertical">
+          <Form.Item name="route_type" hidden><Input /></Form.Item>
           <Form.Item name="model_pattern" label="模型匹配规则" rules={[{ required: true }]} tooltip="支持通配符，如 gpt-4*">
             <Input placeholder="如: gpt-4*" />
           </Form.Item>
@@ -275,12 +264,20 @@ const ConfigRoute = () => {
 
           <Row gutter={16}>
             <Col span={12}>
-              <Form.Item name="timeout" label="超时时间 (秒)" tooltip="-1 表示不超时（永久等待），其他为秒数">
-                <InputNumber min={-1} style={{ width: '100%' }} />
+              <Form.Item name="timeout" label="超时时间 (秒)" tooltip="-1 表示不超时（永久等待），其他为秒数"
+                rules={[{ validator: async (_, value) => {
+                  if (!isRouteTimeout(value)) throw new Error('请输入 -1 或 1 至 2147483647 之间的整数')
+                } }]}
+              >
+                <InputNumber style={{ width: '100%' }} />
               </Form.Item>
             </Col>
             <Col span={12}>
-              <Form.Item name="priority" label="优先级" tooltip="数值越大优先级越高">
+              <Form.Item name="priority" label="优先级" tooltip="数值越大优先级越高"
+                rules={[{ validator: async (_, value) => {
+                  if (!isRoutePriority(value)) throw new Error('请输入 -2147483648 至 2147483647 之间的整数')
+                } }]}
+              >
                 <InputNumber style={{ width: '100%' }} />
               </Form.Item>
             </Col>
